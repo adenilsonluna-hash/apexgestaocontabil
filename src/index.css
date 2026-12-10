@@ -1,0 +1,344 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ============================================================================
+   UNIVERSAL HARMONIOUS DUAL-THEME PALETTE (LIGHT / WHITE & DARK / SLATE)
+   60% Calm Neutral Canvas · 30% Clean Structural Surfaces · 10% Ocean Teal
+   ============================================================================ */
+
+:root {
+  color-scheme: light;
+  --chart-grid: #E2E8F0;
+  --chart-axis: #475569;
+  --chart-income: #0D9488;
+  --chart-expense: #DC2626;
+
+  --surface-canvas: #F6F8FB;
+  --surface-card: #FFFFFF;
+  --surface-subtle: #F1F5F9;
+  --surface-elevated: #FFFFFF;
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+
+  --accent-primary: #0D9488;
+  --accent-hover: #0F766E;
+  --accent-soft: #F0FDFA;
+  --accent-border: #99F6E4;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --chart-grid: #1E2E47;
+  --chart-axis: #94A3B8;
+  --chart-income: #2DD4BF;
+  --chart-expense: #F87171;
+
+  --surface-canvas: #0B1120;
+  --surface-card: #111A2E;
+  --surface-subtle: #0F172A;
+  --surface-elevated: #16223A;
+  --border-subtle: #1E2E47;
+  --border-strong: #2C4161;
+
+  --text-primary: #F1F5F9;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+
+  --accent-primary: #14B8A6;
+  --accent-hover: #2DD4BF;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --accent-border: rgba(45, 212, 191, 0.34);
+}
+
+body {
+  font-family: 'Manrope', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  background-color: var(--surface-canvas);
+  background-image:
+    radial-gradient(ellipse 75% 42% at 88% -6%, rgba(13, 148, 136, 0.06), transparent 64%),
+    radial-gradient(ellipse 60% 38% at 10% 100%, rgba(59, 130, 246, 0.05), transparent 60%);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  margin: 0;
+  -webkit-font-smoothing: antialiased;
+}
+
+.dark body {
+  background-color: var(--surface-canvas);
+  background-image:
+    radial-gradient(ellipse 72% 44% at 86% 0%, rgba(20, 184, 166, 0.10), transparent 60%),
+    radial-gradient(ellipse 62% 42% at 12% 100%, rgba(56, 189, 248, 0.08), transparent 62%);
+  background-attachment: fixed;
+  color: var(--text-primary);
+}
+
+.font-display,
+h1,
+h2,
+h3 {
+  font-family: 'Plus Jakarta Sans', 'Manrope', system-ui, sans-serif;
+  text-wrap: balance;
+}
+
+/* Dual-Theme Shell Surfaces (Crisp White in Light · Calm Deep Slate in Dark) */
+.apex-sidebar-gradient {
+  background: linear-gradient(180deg, #FFFFFF 0%, #F9FBFD 100%);
+}
+
+.dark .apex-sidebar-gradient {
+  background: linear-gradient(180deg, #0F172A 0%, #0C1527 100%);
+}
+
+.apex-topbar-navy {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+}
+
+.dark .apex-topbar-navy {
+  background: rgba(15, 23, 42, 0.94);
+  backdrop-filter: blur(10px);
+}
+
+.apex-login-gradient {
+  background:
+    radial-gradient(circle at 18% 20%, rgba(13, 148, 136, 0.14), transparent 48%),
+    radial-gradient(circle at 84% 82%, rgba(59, 130, 246, 0.12), transparent 48%),
+    linear-gradient(145deg, #F8FAFC 0%, #EFF6FF 50%, #F0FDFA 100%);
+}
+
+.dark .apex-login-gradient {
+  background:
+    radial-gradient(circle at 18% 20%, rgba(20, 184, 166, 0.18), transparent 48%),
+    radial-gradient(circle at 84% 82%, rgba(59, 130, 246, 0.16), transparent 48%),
+    linear-gradient(145deg, #090F1D 0%, #0F1C33 52%, #0C252B 100%);
+}
+
+.apex-nav-active {
+  background: #F0FDFA;
+  color: #0F766E;
+  border: 1px solid #99F6E4;
+  box-shadow: 0 2px 8px -4px rgba(13, 148, 136, 0.22);
+}
+
+.dark .apex-nav-active {
+  background: rgba(20, 184, 166, 0.16);
+  color: #5EEAD4;
+  border: 1px solid rgba(45, 212, 191, 0.34);
+  box-shadow: 0 4px 12px -6px rgba(20, 184, 166, 0.35);
+}
+
+/* Serene Executive Hero (Airy Pearl-Teal in Light · Calm Deep Slate-Teal in Dark) */
+.apex-hero-executive {
+  background:
+    radial-gradient(ellipse 55% 85% at 92% 14%, rgba(13, 148, 136, 0.09), transparent 62%),
+    radial-gradient(ellipse 48% 75% at 10% 90%, rgba(59, 130, 246, 0.07), transparent 64%),
+    linear-gradient(135deg, #FFFFFF 0%, #F7FCFB 58%, #F3F8FE 100%);
+  border: 1px solid #D8E6E8;
+  box-shadow: 0 8px 24px -18px rgba(15, 23, 42, 0.14);
+}
+
+.dark .apex-hero-executive {
+  background:
+    radial-gradient(ellipse 55% 85% at 90% 16%, rgba(20, 184, 166, 0.16), transparent 62%),
+    radial-gradient(ellipse 48% 75% at 12% 90%, rgba(56, 189, 248, 0.13), transparent 65%),
+    linear-gradient(135deg, #0F172A 0%, #13223A 56%, #0F2B30 100%);
+  border: 1px solid #223854;
+  box-shadow: 0 14px 32px -20px rgba(2, 6, 23, 0.72);
+}
+
+/* Unified Dual-Theme CRM APEX Surfaces */
+.apex-crm-canvas {
+  background: #F6F8FB;
+}
+
+.dark .apex-crm-canvas {
+  background: #0B1120;
+}
+
+.apex-crm-header {
+  background: #FFFFFF;
+}
+
+.dark .apex-crm-header {
+  background: #0F172A;
+}
+
+.apex-crm-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+}
+
+.dark .apex-crm-card {
+  background: #111A2E;
+  border: 1px solid #1E2E47;
+}
+
+/* Harmonized Executive KPI Cards (Crisp White in Light · Calm Elevated Slate in Dark) */
+.apex-kpi-navy {
+  background: linear-gradient(155deg, #FFFFFF 0%, #F8FBFF 100%);
+  border: 1px solid #DCE7F5;
+  box-shadow: 0 6px 18px -14px rgba(15, 23, 42, 0.12);
+}
+
+.dark .apex-kpi-navy {
+  background: linear-gradient(145deg, #111C32 0%, #142542 100%);
+  border: 1px solid #233B61;
+  box-shadow: 0 12px 24px -18px rgba(2, 6, 23, 0.65);
+}
+
+.apex-kpi-emerald {
+  background: linear-gradient(155deg, #FFFFFF 0%, #F3FCF9 100%);
+  border: 1px solid #CCF0E6;
+  box-shadow: 0 6px 18px -14px rgba(13, 148, 136, 0.14);
+}
+
+.dark .apex-kpi-emerald {
+  background: linear-gradient(145deg, #101E2E 0%, #103137 100%);
+  border: 1px solid #1E494D;
+  box-shadow: 0 12px 24px -18px rgba(2, 6, 23, 0.65);
+}
+
+.apex-kpi-amber {
+  background: linear-gradient(155deg, #FFFFFF 0%, #FFFBF2 100%);
+  border: 1px solid #F3E5C2;
+  box-shadow: 0 6px 18px -14px rgba(180, 120, 20, 0.12);
+}
+
+.dark .apex-kpi-amber {
+  background: linear-gradient(145deg, #151E30 0%, #24262E 100%);
+  border: 1px solid #3D3B32;
+  box-shadow: 0 12px 24px -18px rgba(2, 6, 23, 0.65);
+}
+
+.apex-kpi-indigo {
+  background: linear-gradient(155deg, #FFFFFF 0%, #F7F7FF 100%);
+  border: 1px solid #E0E3F7;
+  box-shadow: 0 6px 18px -14px rgba(67, 56, 202, 0.12);
+}
+
+.dark .apex-kpi-indigo {
+  background: linear-gradient(145deg, #131B32 0%, #1C2345 100%);
+  border: 1px solid #2E3766;
+  box-shadow: 0 12px 24px -18px rgba(2, 6, 23, 0.65);
+}
+
+/* Primary Buttons — Refined Ocean Teal */
+.apex-btn-primary {
+  background: #0D9488;
+  color: #FFFFFF;
+  border: 1px solid #0F766E;
+  box-shadow: 0 4px 12px -6px rgba(13, 148, 136, 0.45);
+}
+
+.apex-btn-primary:hover {
+  background: #0F766E;
+}
+
+.dark .apex-btn-primary {
+  background: #14B8A6;
+  color: #042F2E;
+  border: 1px solid #2DD4BF;
+  box-shadow: 0 6px 14px -8px rgba(20, 184, 166, 0.48);
+}
+
+.dark .apex-btn-primary:hover {
+  background: #2DD4BF;
+}
+
+.apex-btn-gold {
+  background: #0D9488;
+  color: #FFFFFF;
+  border: 1px solid #0F766E;
+  box-shadow: 0 4px 12px -6px rgba(13, 148, 136, 0.42);
+}
+
+.apex-btn-gold:hover {
+  background: #0F766E;
+}
+
+.dark .apex-btn-gold {
+  background: #14B8A6;
+  color: #042F2E;
+  border: 1px solid #2DD4BF;
+}
+
+.dark .apex-btn-gold:hover {
+  background: #2DD4BF;
+}
+
+.apex-header-accent {
+  background: linear-gradient(90deg, #0D9488 0%, #0EA5E9 55%, #14B8A6 100%);
+}
+
+.apex-trust-strip {
+  background: linear-gradient(135deg, #FFFFFF 0%, #F4FAF9 100%);
+}
+
+.dark .apex-trust-strip {
+  background: linear-gradient(135deg, #0F172A 0%, #122536 100%);
+}
+
+.apex-trust-gold-cap {
+  background: linear-gradient(135deg, #0D9488 0%, #0F766E 100%);
+}
+
+/* Tactile focus ring polish across all system form controls */
+input:not([type="checkbox"]):not([type="radio"]),
+select,
+textarea {
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: #0D9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.16);
+}
+
+.dark input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.dark select:focus-visible,
+.dark textarea:focus-visible {
+  border-color: #2DD4BF;
+  box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.20);
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', 'Manrope', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Mobile-first table & summary card responsiveness ergonomics */
+html,
+body {
+  overflow-x: clip;
+}
+
+.overflow-x-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+@media (max-width: 639px) {
+  .overflow-x-auto > table th,
+  .overflow-x-auto > table td {
+    padding-left: 0.625rem;
+    padding-right: 0.625rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

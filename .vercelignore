@@ -1,0 +1,12 @@
+.data
+.playwright-cli
+.aistudio
+coverage
+prisma
+README.md
+**/*.test.ts
+**/*.log
+*.pfx
+*.p12
+*.pem
+*.key

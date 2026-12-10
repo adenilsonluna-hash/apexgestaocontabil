@@ -1,0 +1,466 @@
+// ============================================================================
+// CRM APEX — Schema Completo do Banco de Dados (Prisma + PostgreSQL)
+// Central Omnichannel WhatsApp Business (Meta Cloud API + Evolution QR),
+// Google Calendar/Contatos, IA Integrada, SLA Humano em Tempo Real e Kanban.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum UserRole {
+  OWNER
+  ADMIN
+  SUPERVISOR
+  AGENT
+  AI_BOT
+}
+
+enum WhatsappProvider {
+  META_CLOUD_API
+  EVOLUTION_QR
+}
+
+enum ConnectionStatus {
+  CONNECTED
+  CONNECTING
+  DISCONNECTED
+  BANNED_RISK
+}
+
+enum ConversationStatus {
+  QUEUED           // Na fila (AGORA)
+  IN_PROGRESS      // Em atendimento (AGORA)
+  SCHEDULED        // Com follow-up/disparo agendado
+  RESOLVED_WON     // Encerrada com conversão
+  RESOLVED_NO_CONV // Encerrada sem conversão
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND_HUMAN
+  OUTBOUND_AI
+  OUTBOUND_AUTOMATION
+}
+
+enum MessageContentType {
+  TEXT
+  AUDIO
+  IMAGE
+  VIDEO
+  DOCUMENT
+  TEMPLATE
+  INTERNAL_NOTE
+}
+
+enum ScheduledStatus {
+  PENDING
+  PROCESSING
+  SENT
+  CANCELLED_BY_REPLY
+  CANCELLED_MANUAL
+  FAILED
+}
+
+enum TemplateCategory {
+  MARKETING
+  UTILITY
+  AUTHENTICATION
+  QUICK_REPLY
+}
+
+enum TemplateApprovalStatus {
+  APPROVED
+  PENDING
+  REJECTED
+}
+
+enum LeadSourceChannel {
+  META_ADS
+  GOOGLE_ADS
+  ORGANIC_SEARCH
+  WHATSAPP_DIRECT
+  REFERRAL
+  WEBSITE_FORM
+}
+
+enum AppointmentSyncStatus {
+  SYNCED
+  PENDING_SYNC
+  CANCELLED
+  ERROR
+}
+
+// ----------------------------------------------------------------------------
+// 1. Users & Team Presence
+// ----------------------------------------------------------------------------
+
+model User {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  email          String   @unique
+  avatarUrl      String?
+  role           UserRole @default(AGENT)
+  isOnline       Boolean  @default(false)
+  lastSeenAt     DateTime @default(now())
+  maxConcurrent  Int      @default(8)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  assignedConversations Conversation[]     @relation("AssignedAgent")
+  sentMessages          Message[]
+  ownedDeals            Deal[]
+  appointments          Appointment[]
+  scheduledMessages     ScheduledMessage[]
+
+  @@index([organizationId, isOnline])
+  @@map("users")
+}
+
+// ----------------------------------------------------------------------------
+// 2. WhatsApp Business Instances (Meta Official + Evolution QR)
+// ----------------------------------------------------------------------------
+
+model WhatsappInstance {
+  id                  String           @id @default(cuid())
+  organizationId      String
+  displayName         String
+  phoneNumber         String
+  profilePhotoUrl     String?
+  provider            WhatsappProvider
+  status              ConnectionStatus @default(DISCONNECTED)
+  phoneNumberId       String?          // Meta Cloud API
+  wabaId              String?          // WhatsApp Business Account ID
+  evolutionInstanceId String?          // Evolution API QR Session
+  webhookSecretHash   String?
+  monthlyMsgQuota     Int              @default(1000)
+  monthlyMsgUsed      Int              @default(0)
+  aiTokensBalance     Int              @default(1000000)
+  connectedAt         DateTime?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  conversations     Conversation[]
+  scheduledMessages ScheduledMessage[]
+  templates         Template[]
+
+  @@unique([organizationId, phoneNumber])
+  @@index([organizationId, status])
+  @@map("whatsapp_instances")
+}
+
+// ----------------------------------------------------------------------------
+// 3. Contacts & 4. Lead Tracking (UTM / Ads Attribution)
+// ----------------------------------------------------------------------------
+
+model Contact {
+  id                String   @id @default(cuid())
+  organizationId    String
+  externalClientId  String?  // Vinculo opcional com o cadastro de Empresas/Clientes APEX
+  name              String
+  companyName       String?
+  phoneE164         String
+  email             String?
+  avatarUrl         String?
+  tags              String[] @default([])
+  lifetimeValue     Decimal  @default(0) @db.Decimal(12, 2)
+  googleContactId   String?
+  notes             String?  @db.Text
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tracking      LeadTracking?
+  conversations Conversation[]
+  deals         Deal[]
+  appointments  Appointment[]
+
+  @@unique([organizationId, phoneE164])
+  @@index([organizationId, createdAt])
+  @@map("contacts")
+}
+
+model LeadTracking {
+  id             String            @id @default(cuid())
+  contactId      String            @unique
+  channel        LeadSourceChannel @default(ORGANIC_SEARCH)
+  utmSource      String?
+  utmMedium      String?
+  utmCampaign    String?
+  utmContent     String?
+  utmTerm        String?
+  adClickId      String?           // fbclid / gclid
+  landingPageUrl String?
+  referrerUrl    String?
+  firstTouchAt   DateTime          @default(now())
+  lastTouchAt    DateTime          @updatedAt
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@index([channel, utmCampaign])
+  @@map("lead_tracking")
+}
+
+// ----------------------------------------------------------------------------
+// 5. Conversations & 6. Messages
+// ----------------------------------------------------------------------------
+
+model Conversation {
+  id                     String             @id @default(cuid())
+  organizationId         String
+  protocolCode           String             @unique
+  whatsappInstanceId     String
+  contactId              String
+  assignedUserId         String?
+  aiAgentId              String?
+  status                 ConversationStatus @default(QUEUED)
+  unreadCount            Int                @default(0)
+  tags                   String[]           @default([])
+  enteredQueueAt         DateTime           @default(now())
+  firstInboundAt         DateTime           @default(now())
+  firstHumanResponseAt   DateTime?
+  lastInboundAt          DateTime?
+  lastOutboundAt         DateTime?
+  closedAt               DateTime?
+  converted              Boolean            @default(false)
+  aiSummary              String?            @db.Text
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+
+  instance          WhatsappInstance   @relation(fields: [whatsappInstanceId], references: [id])
+  contact           Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  assignedUser      User?              @relation("AssignedAgent", fields: [assignedUserId], references: [id])
+  aiAgent           AiAgent?           @relation(fields: [aiAgentId], references: [id])
+  messages          Message[]
+  scheduledMessages ScheduledMessage[]
+  slaMetrics        SlaMetric[]
+
+  @@index([organizationId, status, enteredQueueAt])
+  @@index([organizationId, firstInboundAt])
+  @@index([assignedUserId, status])
+  @@map("conversations")
+}
+
+model Message {
+  id                String             @id @default(cuid())
+  conversationId    String
+  senderUserId      String?
+  direction         MessageDirection
+  contentType       MessageContentType @default(TEXT)
+  body              String             @db.Text
+  mediaUrl          String?
+  templateName      String?
+  whatsappMessageId String?            @unique
+  aiTokensConsumed  Int                @default(0)
+  deliveredAt       DateTime?
+  readAt            DateTime?
+  createdAt         DateTime           @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderUser   User?        @relation(fields: [senderUserId], references: [id])
+
+  @@index([conversationId, createdAt])
+  @@index([direction, createdAt])
+  @@map("messages")
+}
+
+// ----------------------------------------------------------------------------
+// 7. Scheduled Messages (Individual + Batch + Auto-Cancel on Reply)
+// ----------------------------------------------------------------------------
+
+model ScheduledMessage {
+  id                 String          @id @default(cuid())
+  organizationId     String
+  whatsappInstanceId String
+  conversationId     String
+  createdByUserId    String?
+  batchCampaignId    String?         // Agrupador para disparos em massa
+  body               String          @db.Text
+  templateId         String?
+  scheduledFor       DateTime
+  cancelOnReply      Boolean         @default(true)
+  antiBlockDelayMs   Int             @default(8000)
+  status             ScheduledStatus @default(PENDING)
+  attempts           Int             @default(0)
+  lastError          String?
+  sentAt             DateTime?
+  cancelledAt        DateTime?
+  cancelReason       String?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  instance     WhatsappInstance @relation(fields: [whatsappInstanceId], references: [id])
+  conversation Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  createdBy    User?            @relation(fields: [createdByUserId], references: [id])
+  template     Template?        @relation(fields: [templateId], references: [id])
+
+  @@index([status, scheduledFor])
+  @@index([conversationId, status, cancelOnReply])
+  @@map("scheduled_messages")
+}
+
+// ----------------------------------------------------------------------------
+// 8. Templates (Meta Approved + Quick Replies "/")
+// ----------------------------------------------------------------------------
+
+model Template {
+  id                 String                 @id @default(cuid())
+  organizationId     String
+  whatsappInstanceId String?
+  name               String
+  shortcut           String?                // Ex: "/proposta"
+  category           TemplateCategory       @default(UTILITY)
+  language           String                 @default("pt_BR")
+  body               String                 @db.Text
+  variables          String[]               @default([])
+  approvalStatus     TemplateApprovalStatus @default(APPROVED)
+  metaTemplateId     String?
+  usageCount         Int                    @default(0)
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  instance          WhatsappInstance?  @relation(fields: [whatsappInstanceId], references: [id])
+  scheduledMessages ScheduledMessage[]
+
+  @@unique([organizationId, name])
+  @@map("templates")
+}
+
+// ----------------------------------------------------------------------------
+// 9. AI Agents (End-to-End Conversational & Qualification Assistants)
+// ----------------------------------------------------------------------------
+
+model AiAgent {
+  id                     String   @id @default(cuid())
+  organizationId         String
+  name                   String
+  roleDescription        String
+  modelName              String   @default("gemini-4-hydrogen")
+  systemPrompt           String   @db.Text
+  knowledgeBaseNotes     String   @db.Text
+  isActive               Boolean  @default(true)
+  autoQualifyLeads       Boolean  @default(true)
+  handoffOnHumanRequest  Boolean  @default(true)
+  maxAutoTurns           Int      @default(6)
+  tokensUsedToday        Int      @default(0)
+  conversationsHandled   Int      @default(0)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  conversations Conversation[]
+
+  @@index([organizationId, isActive])
+  @@map("ai_agents")
+}
+
+// ----------------------------------------------------------------------------
+// 10. Pipeline Stages & 11. Deals (Kanban Funil de Vendas)
+// ----------------------------------------------------------------------------
+
+model PipelineStage {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  slug           String
+  colorHex       String   @default("#10B981")
+  position       Int
+  isWonStage     Boolean  @default(false)
+  isLostStage    Boolean  @default(false)
+  slaWarnMinutes Int      @default(60)
+  createdAt      DateTime @default(now())
+
+  deals Deal[]
+
+  @@unique([organizationId, slug])
+  @@index([organizationId, position])
+  @@map("pipeline_stages")
+}
+
+model Deal {
+  id               String   @id @default(cuid())
+  organizationId   String
+  contactId        String
+  stageId          String
+  ownerUserId      String?
+  title            String
+  estimatedValue   Decimal  @default(0) @db.Decimal(12, 2)
+  probabilityPct   Int      @default(50)
+  lastInteractionAt DateTime @default(now())
+  expectedCloseAt  DateTime?
+  wonAt            DateTime?
+  lostAt           DateTime?
+  lostReason       String?
+  notes            String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  contact Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  stage   PipelineStage @relation(fields: [stageId], references: [id])
+  owner   User?         @relation(fields: [ownerUserId], references: [id])
+
+  @@index([organizationId, stageId])
+  @@index([contactId])
+  @@map("deals")
+}
+
+// ----------------------------------------------------------------------------
+// 12. Appointments (Google Calendar Sync)
+// ----------------------------------------------------------------------------
+
+model Appointment {
+  id                  String                @id @default(cuid())
+  organizationId      String
+  contactId           String
+  organizerUserId     String?
+  title               String
+  description         String?               @db.Text
+  startsAt            DateTime
+  endsAt              DateTime
+  meetingUrl          String?
+  googleEventId       String?               @unique
+  syncStatus          AppointmentSyncStatus @default(SYNCED)
+  reminderSentMinutes Int?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  contact   Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organizer User?   @relation(fields: [organizerUserId], references: [id])
+
+  @@index([organizationId, startsAt])
+  @@map("appointments")
+}
+
+// ----------------------------------------------------------------------------
+// 13. Real-Time SLA Metrics (Human Response Speed & Daily Buckets)
+// ----------------------------------------------------------------------------
+
+model SlaMetric {
+  id                      String   @id @default(cuid())
+  organizationId          String
+  conversationId          String
+  metricDate              DateTime @db.Date
+  hourBucket              Int      // 0..23 para o gráfico Ritmo do Dia
+  firstResponseSeconds    Int?     // Tempo entre entrada do cliente e 1ª resposta humana
+  withinFiveMinutes       Boolean  @default(false)
+  queueWaitSeconds        Int      @default(0)
+  humanMessagesCount      Int      @default(0)
+  aiMessagesCount         Int      @default(0)
+  closedWithoutConversion Boolean  @default(false)
+  converted               Boolean  @default(false)
+  recordedAt              DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, metricDate, hourBucket])
+  @@index([organizationId, metricDate, withinFiveMinutes])
+  @@map("sla_metrics")
+}

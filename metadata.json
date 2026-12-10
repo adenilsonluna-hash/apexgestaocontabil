@@ -1,0 +1,6 @@
+{
+  "name": "APEX Gestão Inteligente",
+  "description": "Sistema de gestão contábil e financeira com contas a receber e pagar, planos e contratos, emissão de recibos em PDF, relatórios e área de documentos do cliente.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
