@@ -88,6 +88,7 @@ export interface ReceiptDocumentData {
   direction: 'recebimento' | 'pagamento';
   emitterCardTitle: string;
   counterpartyCardTitle: string;
+  settledBy?: string;
   filename: string;
 }
 
@@ -112,6 +113,7 @@ export interface GenerateReceiptPdfOptions {
   pixTipo?: string;
   pixChave?: string;
   direction?: 'recebimento' | 'pagamento';
+  settledBy?: string;
 }
 
 const money = (v: number): string => brl(v).replace(/\u00a0/g, ' ');
@@ -226,14 +228,19 @@ export function buildReceiptDocumentData(
   const pixNome = (provider.pixNome || '').trim();
   const pixBeneficiaryDistinct = pixNome && normalizeCmp(pixNome) !== normalizeCmp(accNome);
 
+  const settledBy = (opts?.settledBy || entry.baixadoPor || '').trim() || undefined;
   const customNote = opts?.notes?.trim() || entry.robs?.trim() || '';
-  const observationText =
+  const baseObservationText =
     customNote ||
     (effectiveRemaining > 0
       ? `Saldo remanescente de ${money(effectiveRemaining)} em aberto para quitação posterior.`
       : isPaymentReceipt
         ? 'Declaramos para os devidos fins que o pagamento acima discriminado foi efetuado, dando plena quitação.'
         : 'Firmamos o presente recibo dando plena e irrevogável quitação da importância discriminada.');
+  const observationText =
+    settledBy && !baseObservationText.toLowerCase().includes('baixado por')
+      ? `${baseObservationText} · Baixado por: ${settledBy}`
+      : baseObservationText;
 
   const cleanClient = c.nome
     .normalize('NFD')
@@ -308,6 +315,7 @@ export function buildReceiptDocumentData(
     direction: isPaymentReceipt ? 'pagamento' : 'recebimento',
     emitterCardTitle: isPaymentReceipt ? 'PAGADOR / EMPRESA' : 'PRESTADOR DE SERVIÇO',
     counterpartyCardTitle: isPaymentReceipt ? 'PAGAMOS A (BENEFICIÁRIO)' : 'RECEBEMOS DE',
+    settledBy,
     filename,
   };
 }
@@ -988,3 +996,229 @@ export async function generateReceiptPdf(
     backgroundRgb: model.pageBg,
   };
 }
+
+export interface FinancialTitlePdfInput {
+  direction: 'receber' | 'pagar';
+  companyName: string;
+  companyDoc?: string;
+  companyContact?: string;
+  counterpartyName: string;
+  counterpartyDoc?: string;
+  description: string;
+  category?: string;
+  documentoRef?: string;
+  dueDate: string;
+  totalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  statusLabel: string;
+  paymentMethod?: string;
+  pixType?: string;
+  pixKey?: string;
+  notes?: string;
+  settledBy?: string;
+  settledDate?: string | null;
+}
+
+/**
+ * Generates an executive A5-landscape PDF preview for any Contas a Receber
+ * (Demonstrativo de Cobrança) or Contas a Pagar (Demonstrativo de Obrigação)
+ * so users can always click "Visualizar PDF" even before settlement.
+ */
+export function generateFinancialTitlePdf(
+  input: FinancialTitlePdfInput,
+): { blob: Blob; filename: string } {
+  const pageW = RECEIPT_HALF_PAGE_WIDTH_MM;
+  const pageH = RECEIPT_HALF_PAGE_HEIGHT_MM;
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: [pageW, pageH],
+  });
+
+  const margin = 10;
+  const contentW = pageW - margin * 2;
+  const navy: RGB = [11, 31, 58];
+  const gold: RGB = [200, 155, 60];
+  const slate: RGB = [74, 94, 122];
+  const dark: RGB = [15, 23, 42];
+  const lightBg: RGB = [247, 250, 254];
+  const border: RGB = [216, 225, 238];
+
+  // Top executive navy bar
+  doc.setFillColor(...navy);
+  doc.rect(0, 0, pageW, 24, 'F');
+  doc.setFillColor(...gold);
+  doc.rect(0, 24, pageW, 1.4, 'F');
+
+  const isRec = input.direction === 'receber';
+  const docTitle = isRec
+    ? 'DEMONSTRATIVO DE CONTA A RECEBER'
+    : 'DEMONSTRATIVO DE CONTA A PAGAR';
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(255, 255, 255);
+  doc.text(fitPdfText(doc, input.companyName || 'APEX Inteligência Empresarial', 120), margin, 11);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(229, 189, 89);
+  doc.text(docTitle, margin, 17.5);
+
+  if (input.companyDoc || input.companyContact) {
+    doc.setFontSize(7.2);
+    doc.setTextColor(203, 213, 225);
+    const meta = [input.companyDoc, input.companyContact].filter(Boolean).join(' · ');
+    doc.text(fitPdfText(doc, meta, 120), margin, 21.8);
+  }
+
+  // Right status & value badge in header
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(229, 189, 89);
+  doc.text(input.statusLabel.toUpperCase(), pageW - margin, 10.5, { align: 'right' });
+
+  doc.setFontSize(13);
+  doc.setTextColor(255, 255, 255);
+  doc.text(money(input.totalAmount), pageW - margin, 18, { align: 'right' });
+
+  // Details block
+  let y = 32;
+  doc.setFillColor(...lightBg);
+  doc.setDrawColor(...border);
+  doc.roundedRect(margin, y, contentW, 24, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(...slate);
+  doc.text(isRec ? 'CLIENTE / PAGADOR' : 'FORNECEDOR / BENEFICIÁRIO', margin + 4, y + 5.5);
+  doc.text('VENCIMENTO', margin + 112, y + 5.5);
+  doc.text('FORMA PREVISTA', margin + 148, y + 5.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(...dark);
+  doc.text(fitPdfText(doc, input.counterpartyName || '—', 102), margin + 4, y + 12);
+
+  doc.setFontSize(9.5);
+  doc.text(formatDate(input.dueDate), margin + 112, y + 12);
+  doc.text(fitPdfText(doc, input.paymentMethod || 'Pix', 36), margin + 148, y + 12);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+  doc.setTextColor(...slate);
+  const partyMeta = [
+    input.counterpartyDoc ? `Doc.: ${input.counterpartyDoc}` : '',
+    input.category ? `Categoria: ${input.category}` : '',
+    input.documentoRef ? `Ref.: ${input.documentoRef}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  doc.text(fitPdfText(doc, partyMeta || 'Sem documento de referência', contentW - 8), margin + 4, y + 19.5);
+
+  // Description & financial summary
+  y += 29;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(...border);
+  doc.roundedRect(margin, y, contentW, 38, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(...slate);
+  doc.text('DESCRIÇÃO DO LANÇAMENTO', margin + 4, y + 6);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(...dark);
+  doc.text(fitPdfText(doc, input.description, contentW - 8), margin + 4, y + 13);
+
+  // 3 value columns inside box
+  const colY = y + 22;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(...slate);
+  doc.text('VALOR TOTAL', margin + 4, colY);
+  doc.text('VALOR BAIXADO', margin + 62, colY);
+  doc.text('SALDO EM ABERTO', margin + 122, colY);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(...dark);
+  doc.text(money(input.totalAmount), margin + 4, colY + 6.5);
+  doc.setTextColor(14, 122, 84);
+  doc.text(money(input.paidAmount), margin + 62, colY + 6.5);
+  doc.setTextColor(input.remainingAmount > 0 ? 185 : 14, input.remainingAmount > 0 ? 56 : 122, input.remainingAmount > 0 ? 44 : 84);
+  doc.text(money(input.remainingAmount), margin + 122, colY + 6.5);
+
+  if (input.settledBy) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(...navy);
+    const settledLine = `Baixado por: ${input.settledBy}${
+      input.settledDate ? ` em ${formatDate(input.settledDate)}` : ''
+    }`;
+    doc.text(fitPdfText(doc, settledLine, contentW - 8), margin + 4, y + 34.5);
+  }
+
+  // Pix / Notes box
+  y += 43;
+  doc.setFillColor(...lightBg);
+  doc.setDrawColor(...border);
+  doc.roundedRect(margin, y, contentW, 24, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(...slate);
+  doc.text(
+    isRec && input.pixKey ? 'DADOS PARA PAGAMENTO (PIX) E OBSERVAÇÕES' : 'OBSERVAÇÕES',
+    margin + 4,
+    y + 5.5,
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...dark);
+  const noteParts = [
+    isRec && input.pixKey
+      ? `Chave Pix (${input.pixType || 'Chave'}): ${input.pixKey}`
+      : '',
+    input.notes?.trim() || '',
+  ].filter(Boolean);
+  const noteStr =
+    noteParts.join(' · ') ||
+    (isRec
+      ? 'Título a receber emitido via plataforma APEX Inteligência Empresarial.'
+      : 'Obrigação financeira controlada via plataforma APEX Inteligência Empresarial.');
+  const wrapped = doc.splitTextToSize(noteStr, contentW - 8) as string[];
+  doc.text(wrapped.slice(0, 3), margin + 4, y + 11.5);
+
+  // Footer
+  doc.setDrawColor(...border);
+  doc.line(margin, pageH - 12, pageW - margin, pageH - 12);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(...slate);
+  doc.text(
+    'APEX Inteligência Empresarial · Plataforma de Gestão Contábil, Fiscal e Financeiro',
+    margin,
+    pageH - 7,
+  );
+  doc.text(`Emitido em ${formatDate(new Date().toISOString().slice(0, 10))}`, pageW - margin, pageH - 7, {
+    align: 'right',
+  });
+
+  const cleanDesc = (input.description || 'titulo')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\w]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 36);
+  const prefix = isRec ? 'Conta-a-Receber' : 'Conta-a-Pagar';
+
+  return {
+    blob: doc.output('blob'),
+    filename: `${prefix}-${cleanDesc || 'Titulo'}.pdf`,
+  };
+}
+

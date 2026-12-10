@@ -60,6 +60,8 @@ const createInitialDraft = (member: TeamMember | null): UnifiedUserDraft => {
       isAccountant: false,
       crc: '',
       accountantDefault: false,
+      twoFactorEnabled: false,
+      twoFactorChannel: 'email',
       permissions: syncStaffPermissionsFromAccess(
         defaultRole,
         defaultModules,
@@ -92,6 +94,8 @@ const createInitialDraft = (member: TeamMember | null): UnifiedUserDraft => {
     ),
     crc: member.crc || '',
     accountantDefault: Boolean(member.accountantDefault),
+    twoFactorEnabled: Boolean(member.twoFactorEnabled),
+    twoFactorChannel: member.twoFactorChannel || 'email',
     permissions: resolvedPerms,
   };
 };
@@ -569,6 +573,37 @@ export const UnifiedUserFormModal: React.FC<UnifiedUserFormModalProps> = ({
                   </div>
                 </>
               )}
+              {/* Two-factor authentication (2FA) optional security toggle */}
+              <div className="sm:col-span-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="user-modal-2fa-checkbox"
+                    checked={Boolean(draft.twoFactorEnabled)}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, twoFactorEnabled: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 rounded accent-[#0B1F3A] dark:accent-[#D4AF37]"
+                  />
+                  <span>Exigir verificação em 2 etapas (2FA) no login</span>
+                </label>
+                {draft.twoFactorEnabled && (
+                  <select
+                    aria-label="Canal de envio do código 2FA"
+                    value={draft.twoFactorChannel || 'email'}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        twoFactorChannel: e.target.value as 'email' | 'phone',
+                      }))
+                    }
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-semibold"
+                  >
+                    <option value="email">Código por e-mail</option>
+                    <option value="phone">Código por celular / SMS</option>
+                  </select>
+                )}
+              </div>
             </div>
 
             {/* Optional Accountant CRC row */}

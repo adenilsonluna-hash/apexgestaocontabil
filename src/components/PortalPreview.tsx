@@ -63,6 +63,7 @@ import { BrandCustomizationModal } from './BrandCustomizationModal';
 import { BrandLogo } from './BrandLogo';
 import { CashFlowLineChart } from './CashFlowLineChart';
 import { ClientRadarHub } from './ClientRadarHub';
+import { ClientFinancialHubDashboard } from './ClientFinancialHubDashboard';
 import { ClientFinancialPortalWorkspace } from './ClientFinancialPortalWorkspace';
 import { ClientPlansAndContractsPanel } from './ClientPlansAndContractsPanel';
 import { ClientReceivedQuotesSection } from './ClientReceivedQuotesSection';
@@ -142,6 +143,7 @@ export function PortalPreview({
 
   const [portalTab, setPortalTab] = useState<
     | 'geral'
+    | 'painel_financeiro'
     | 'pendencias'
     | 'relatorios'
     | 'entradas_saidas'
@@ -485,6 +487,22 @@ export function PortalPreview({
               Visão Geral
             </button>
 
+            {hasCompanyFinanceModules && (
+              <button
+                type="button"
+                data-testid="portal-tab-painel-financeiro"
+                onClick={() => setPortalTab('painel_financeiro')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
+                  activePortalTab === 'painel_financeiro'
+                    ? 'apex-nav-active'
+                    : 'text-[#334155] dark:text-[#DCE7F7] hover:text-[#0F172A] dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/10'
+                }`}
+              >
+                <Wallet className="h-3.5 w-3.5" />
+                <span>Painel Financeiro</span>
+              </button>
+            )}
+
             {canViewChecklist && (
               <button
                 type="button"
@@ -804,10 +822,25 @@ export function PortalPreview({
         />
       )}
 
+      {activePortalTab === 'painel_financeiro' && hasCompanyFinanceModules && (
+        <ClientFinancialHubDashboard
+          client={client}
+          state={state}
+          onNavigateTab={(tab) => {
+            if (tab === 'contas_pagar' && canViewPayables) setPortalTab('contas_pagar');
+            else if (tab === 'contas_receber' && canViewReceivables) setPortalTab('contas_receber');
+            else if (tab === 'escrituracao' && canViewCashFlow) setPortalTab('entradas_saidas');
+          }}
+        />
+      )}
+
       {activePortalTab === 'entradas_saidas' && canViewCashFlow && (
         <ClientFinancialPortalWorkspace
           client={client}
           state={state}
+          registeredCompanies={state.c}
+          isCompanyRestricted
+          actorName={safeClient.nome}
           mode="entradas_saidas"
           canCreate={canCreateCashFlow}
           canEdit={canEditCashFlow}
@@ -824,6 +857,9 @@ export function PortalPreview({
         <ClientFinancialPortalWorkspace
           client={client}
           state={state}
+          registeredCompanies={state.c}
+          isCompanyRestricted
+          actorName={safeClient.nome}
           mode="contas_pagar"
           canCreate={canCreatePayables}
           canEdit={canEditPayables}
@@ -840,6 +876,9 @@ export function PortalPreview({
         <ClientFinancialPortalWorkspace
           client={client}
           state={state}
+          registeredCompanies={state.c}
+          isCompanyRestricted
+          actorName={safeClient.nome}
           mode="contas_receber"
           canCreate={canCreateReceivables}
           canEdit={canEditReceivables}

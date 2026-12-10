@@ -22,6 +22,11 @@ import {
   GeneratedReceiptPdfResult,
   generateReceiptPdf,
 } from './pdfReceipt';
+import {
+  getBillPaidAmount,
+  getBillRemainingAmount,
+  getBillSettlements,
+} from './unifiedFinancialEngine';
 import { nextClientReceiptNumber } from './quotes';
 import {
   CommercialDocumentModelId,
@@ -42,6 +47,8 @@ export interface SettlementReceiptContext {
   date: string;
   forma: string;
   notes?: string;
+  /** Name/code of the authenticated user who settled the account. */
+  settledBy?: string;
   /** The issuing company (client company when scoped to a client, or APEX office). */
   issuerCompany?: Client | null;
   ledgerEntry?: LedgerEntry;
@@ -213,6 +220,7 @@ export async function generateSettlementReceiptPdf(
         customAccentHex,
         avulsoPayer: counterpartyOverride,
         direction: ctx.direction,
+        settledBy: ctx.settledBy,
       },
       accountant,
     );
@@ -272,6 +280,7 @@ export async function generateSettlementReceiptPdf(
         customAccentHex,
         avulsoPayer: supplierOverride,
         direction: 'pagamento',
+        settledBy: ctx.settledBy,
       },
       accountant,
     );
@@ -297,6 +306,7 @@ export async function generateSettlementReceiptPdf(
       customAccentHex,
       avulsoPayer: entry.avulsoPagador,
       direction: 'recebimento',
+      settledBy: ctx.settledBy,
     },
     accountant,
   );
@@ -389,6 +399,7 @@ export function buildSettlementReceiptContextFromLedger(
     date: effectiveDate,
     forma: settlement?.forma || entry.forma || 'Pix',
     notes: settlement?.robs || entry.robs,
+    settledBy: settlement?.baixadoPor || entry.baixadoPor,
     issuerCompany: ownerCompany,
     ledgerEntry: entry,
   };
@@ -403,13 +414,33 @@ export function buildSettlementReceiptContextFromPortalBill(
     forma?: string;
     notes?: string;
     receiptNumber?: string;
+    settledBy?: string;
+    amount?: number;
+    originalAmount?: number;
+    remainingAfter?: number;
   },
 ): SettlementReceiptContext {
-  const effectiveDate = opts?.date || bill.pagoEm || new Date().toISOString().slice(0, 10);
+  const settlements = getBillSettlements(bill);
+  const lastSettlement = settlements[settlements.length - 1];
+  const paidAmt = getBillPaidAmount(bill);
+  const remAmt = getBillRemainingAmount(bill);
+  const effectiveDate =
+    opts?.date || lastSettlement?.data || bill.pagoEm || new Date().toISOString().slice(0, 10);
   const receiptNumber =
     opts?.receiptNumber ||
+    lastSettlement?.reciboNumero ||
     bill.reciboNumero ||
     resolveNextPortalReceiptNumber(state, client.id, effectiveDate);
+
+  const effectiveAmount =
+    opts?.amount !== undefined
+      ? opts.amount
+      : paidAmt > 0
+        ? paidAmt
+        : bill.valor;
+  const effectiveOriginal = opts?.originalAmount ?? bill.valor;
+  const effectiveRemaining =
+    opts?.remainingAfter !== undefined ? opts.remainingAfter : remAmt;
 
   return {
     source: 'portal_bill',
@@ -419,12 +450,13 @@ export function buildSettlementReceiptContextFromPortalBill(
     counterpartyName:
       bill.contraparte?.trim() ||
       (bill.tipo === 'pagar' ? 'Fornecedor / Beneficiário' : 'Cliente / Pagador'),
-    amount: bill.valor,
-    originalAmount: bill.valor,
-    remainingAfter: 0,
+    amount: effectiveAmount,
+    originalAmount: effectiveOriginal,
+    remainingAfter: effectiveRemaining,
     date: effectiveDate,
-    forma: opts?.forma || bill.formaPagamento || 'Pix',
-    notes: opts?.notes ?? bill.observacoes,
+    forma: opts?.forma || lastSettlement?.forma || bill.formaPagamento || 'Pix',
+    notes: opts?.notes ?? lastSettlement?.obs ?? bill.observacoes,
+    settledBy: opts?.settledBy || lastSettlement?.baixadoPor || bill.baixadoPor,
     issuerCompany: client,
     portalBill: bill,
   };

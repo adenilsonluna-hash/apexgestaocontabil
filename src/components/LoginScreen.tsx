@@ -52,6 +52,11 @@ import {
   matchesRegisteredRecoveryChannel,
   resolveUserRecoveryProfile,
 } from '../utils/passwordRecovery';
+import {
+  isUserLockedByFailedAttempts,
+  MAX_FAILED_LOGIN_ATTEMPTS,
+  resolveTwoFactorChallengeConfig,
+} from '../utils/authSecurity';
 import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
 import { DEFAULT_MODULES_BY_ROLE } from '../utils/teamAccess';
 import { BrandLogo } from './BrandLogo';
@@ -82,6 +87,10 @@ interface LoginScreenProps {
   onCycleTheme?: () => void;
   onCreateFirstAdmin: (user: LocalUser) => void;
   onLoginSuccess: (user: LocalUser) => void;
+  onRecordFailedLogin?: (
+    userId: string,
+  ) => { lockedNow: boolean; remainingAttempts: number; failedCount: number };
+  onResetFailedLogin?: (userId: string) => void;
   onCompletePasswordReset: (
     userId: string,
     newPasswordHash: { salt: string; h: string },
@@ -104,13 +113,14 @@ type AuthScreenMode =
   | 'register'
   | 'recover'
   | 'request_revocation'
-  | 'force_change_password';
+  | 'force_change_password'
+  | 'two_factor';
 type RecoveryStep = 'identify' | 'channel' | 'verify' | 'done';
 
 const INPUT_CLASS =
-  'w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/90 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none focus:border-teal-600 dark:focus:border-teal-400 focus:ring-2 focus:ring-teal-500/20 transition';
+  'w-full rounded-xl border border-[#CBD7E8] dark:border-[#243B60] bg-white dark:bg-[#0B172A] px-3.5 py-2.5 text-sm text-[#0B1F3A] dark:text-[#F1F5FB] placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none focus:border-[#C89B3C] dark:focus:border-[#D4AF37] focus:ring-2 focus:ring-[#C89B3C]/25 transition';
 
-const LABEL_CLASS = 'block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5';
+const LABEL_CLASS = 'block text-xs font-semibold text-[#1E3558] dark:text-[#C8D6EA] mb-1.5';
 
 const createSaltedCredentials = async (password: string): Promise<{ salt: string; h: string }> => {
   const salt = `${uid()}${uid()}`;
@@ -138,6 +148,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onCycleTheme,
   onCreateFirstAdmin,
   onLoginSuccess,
+  onRecordFailedLogin,
+  onResetFailedLogin,
   onCompletePasswordReset,
   onRequestPasswordRevocation,
   onRegisterNewUserRequest,
@@ -218,6 +230,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [forcedUser, setForcedUser] = useState<LocalUser | null>(null);
   const [forcedNewPassword, setForcedNewPassword] = useState('');
   const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
+
+  // Two-factor authentication (2FA) challenge state
+  const [twoFactorUser, setTwoFactorUser] = useState<LocalUser | null>(null);
+  const [twoFactorChallengeId, setTwoFactorChallengeId] = useState('');
+  const [twoFactorChannel, setTwoFactorChannel] = useState<PasswordRecoveryChannel>('email');
+  const [twoFactorDestination, setTwoFactorDestination] = useState('');
+  const [twoFactorCode, setTwoFactorCode] = useState('');
 
   const loginDetection = useMemo(
     () => detectLoginIdentifier(loginIdentifier),
@@ -389,11 +408,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
-      const ok = await verifySaltedCredentials(password, found.salt, found.h);
-      if (!ok) {
-        setError('Usuário, CPF ou senha incorretos.');
+      // Enforce 5-attempt security lockout (unlock exclusively by Auditor Master)
+      if (isUserLockedByFailedAttempts(found, linkedTeam)) {
+        setError(
+          `Acesso bloqueado após ${MAX_FAILED_LOGIN_ATTEMPTS} tentativas incorretas. Solicite o desbloqueio ao Administrador Master.`,
+        );
         return;
       }
+
+      const ok = await verifySaltedCredentials(password, found.salt, found.h);
+      if (!ok) {
+        const lockResult = onRecordFailedLogin?.(found.id);
+        if (lockResult?.lockedNow) {
+          setError(
+            `Acesso bloqueado após ${MAX_FAILED_LOGIN_ATTEMPTS} tentativas incorretas. Solicite o desbloqueio ao Administrador Master.`,
+          );
+        } else if (lockResult && lockResult.remainingAttempts > 0) {
+          setError(
+            `Senha incorreta. Restam ${lockResult.remainingAttempts} tentativa(s) antes do bloqueio automático.`,
+          );
+        } else {
+          setError('Usuário, CPF ou senha incorretos.');
+        }
+        return;
+      }
+
+      onResetFailedLogin?.(found.id);
 
       if (found.mustChangePassword) {
         setForcedUser(found);
@@ -407,7 +447,92 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
+      // Optional Two-Factor Authentication (2FA) when enabled on the user
+      const twoFactorCfg = resolveTwoFactorChallengeConfig(found, linkedTeam);
+      if (twoFactorCfg && twoFactorCfg.enabled && twoFactorCfg.destination) {
+        try {
+          const response = await fetch('/api/auth/recovery/dispatch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              userId: found.id,
+              userName: linkedTeam?.nome || found.nome,
+              channel: twoFactorCfg.channel,
+              destination: twoFactorCfg.destination,
+              officeName: officeName || 'APEX Inteligência Empresarial',
+            }),
+          });
+          const data = (await response.json().catch(() => ({}))) as {
+            ok?: boolean;
+            challengeId?: string;
+            maskedDestination?: string;
+            error?: string;
+          };
+          if (!response.ok || !data.ok || !data.challengeId) {
+            setError(
+              data.error ||
+                'Não foi possível enviar o código de verificação em 2 etapas. Tente novamente ou contate o Administrador Master.',
+            );
+            return;
+          }
+          setTwoFactorUser(found);
+          setTwoFactorChallengeId(data.challengeId);
+          setTwoFactorChannel(twoFactorCfg.channel);
+          setTwoFactorDestination(data.maskedDestination || twoFactorCfg.maskedDestination);
+          setTwoFactorCode('');
+          setPassword('');
+          setMode('two_factor');
+          setInfoMsg(
+            `Código de verificação em 2 etapas enviado para ${data.maskedDestination || twoFactorCfg.maskedDestination}.`,
+          );
+          return;
+        } catch {
+          setError('Falha ao iniciar a verificação em 2 etapas. Tente novamente.');
+          return;
+        }
+      }
+
       onLoginSuccess(found);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTwoFactorVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!twoFactorUser || !twoFactorChallengeId) {
+      switchMode('login');
+      return;
+    }
+    const cleanCode = twoFactorCode.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Informe o código de 6 dígitos enviado para concluir a verificação em 2 etapas.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/recovery/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: twoFactorChallengeId,
+          userId: twoFactorUser.id,
+          code: cleanCode,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!response.ok || !data.ok) {
+        setError(data.error || 'Código 2FA inválido ou expirado.');
+        return;
+      }
+      const verifiedUser = twoFactorUser;
+      setTwoFactorUser(null);
+      setTwoFactorChallengeId('');
+      setTwoFactorCode('');
+      onLoginSuccess(verifiedUser);
+    } catch {
+      setError('Não foi possível validar o código 2FA. Tente novamente.');
     } finally {
       setLoading(false);
     }
@@ -750,13 +875,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           'Somente o Auditor Master pode revogar senhas quando não for possível recuperar por e-mail.',
       };
     }
+    if (mode === 'two_factor') {
+      return {
+        title: 'Verificação em 2 etapas',
+        subtitle: 'Confirme o código de segurança enviado ao seu canal cadastrado.',
+      };
+    }
     return {
       title: 'Entrar no sistema',
       subtitle: 'Acesse com seu nome de usuário ou CPF e senha individual.',
     };
   }, [isSetup, mode]);
 
-  const showPrimaryTabs = !isSetup && mode !== 'force_change_password';
+  const showPrimaryTabs =
+    !isSetup && mode !== 'force_change_password' && mode !== 'two_factor';
   const activeTabKey: 'login' | 'register' | 'recover' =
     mode === 'register'
       ? 'register'
@@ -765,99 +897,124 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         : 'login';
 
   return (
-    <div className="min-h-screen apex-login-gradient text-slate-900 dark:text-slate-100 flex flex-col justify-center">
+    <div className="min-h-screen bg-[#F4F7FB] dark:bg-[#071122] text-[#0B1F3A] dark:text-[#F1F5FB] flex flex-col justify-center">
       <div className="w-full max-w-6xl mx-auto px-4 py-6 sm:px-6 sm:py-10 lg:px-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
-          {/* Left Executive Institutional Column (Desktop) */}
-          <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between space-y-8 pr-2">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-stretch">
+          {/* Left Executive Institutional Panel (Navy, Gold & White) */}
+          <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between rounded-2xl bg-[#0B1F3A] text-white border border-[#C89B3C]/30 p-8 xl:p-9 shadow-[0_24px_54px_-28px_rgba(11,31,58,0.65)]">
             <div className="space-y-6">
               <div className="flex items-center gap-3.5">
-                <BrandLogo brand={brand} className="h-12 w-12 shrink-0" showText={false} />
+                <div className="rounded-xl bg-white/10 border border-[#C89B3C]/40 p-1.5 shrink-0">
+                  <BrandLogo brand={brand} className="h-11 w-11" showText={false} />
+                </div>
                 <div className="min-w-0">
-                  <div className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
-                    {officeName || 'APEX Gestão Contábil Inteligente'}
+                  <div
+                    data-testid="login-institutional-brand"
+                    className="font-display text-lg font-extrabold tracking-tight text-white leading-tight"
+                  >
+                    APEX Inteligência Empresarial
                   </div>
-                  <div className="text-xs font-medium text-teal-700 dark:text-teal-400 mt-0.5">
-                    Plataforma Contábil, Fiscal e Financeira
+                  <div
+                    data-testid="login-institutional-subtitle"
+                    className="text-xs font-semibold text-[#E5BD59] mt-0.5 leading-snug"
+                  >
+                    Plataforma de Gestão Contábil, Fiscal e Financeiro
                   </div>
                 </div>
               </div>
 
+              <div className="h-[2px] w-14 bg-[#C89B3C]" aria-hidden="true" />
+
               <div className="space-y-3">
-                <h1 className="font-display text-3xl xl:text-[34px] font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.16]">
-                  Acesso seguro para escritório e empresas clientes.
+                <h1
+                  data-testid="login-institutional-tagline"
+                  className="font-display text-3xl xl:text-[32px] font-extrabold tracking-tight text-white leading-[1.18]"
+                >
+                  Acesso seguro para escritório e clientes.
                 </h1>
-                <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Identifique-se com seu <strong className="text-slate-800 dark:text-slate-200 font-semibold">nome de usuário</strong> ou <strong className="text-slate-800 dark:text-slate-200 font-semibold">CPF</strong>. O sistema direciona automaticamente cada perfil para o ambiente autorizado.
+                <p className="text-sm text-[#C8D6EA] leading-relaxed">
+                  Identifique-se com seu <strong className="text-white font-semibold">nome de usuário</strong> ou <strong className="text-white font-semibold">CPF</strong>. O ambiente financeiro, fiscal e contábil é carregado automaticamente conforme sua empresa e perfil.
                 </p>
               </div>
             </div>
 
-            <div className="border-t border-slate-200/90 dark:border-slate-800 pt-6 space-y-4">
+            <div className="border-t border-white/15 pt-6 space-y-4 mt-8">
               <div className="flex items-start gap-3">
-                <UserCheck className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <UserCheck className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                  <div className="text-xs font-bold text-white">
                     Login por usuário ou CPF
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                    Detecção automática com ou sem pontuação, compatível com todos os cadastros ativos.
+                  <p className="text-xs text-[#B6C7DF] mt-0.5">
+                    Detecção automática com ou sem pontuação, preservando todos os cadastros ativos.
                   </p>
                 </div>
               </div>
 
               <div className="flex items-start gap-3">
-                <Building2 className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <Building2 className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                    Permissões e vínculo empresarial
+                  <div className="text-xs font-bold text-white">
+                    Isolamento financeiro por empresa
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                    Auditor Master, equipe interna e Área do Cliente operam com isolamento rigoroso por empresa.
+                  <p className="text-xs text-[#B6C7DF] mt-0.5">
+                    Contas a Pagar, Contas a Receber e Fluxo de Caixa individualizados com conciliação integrada.
                   </p>
                 </div>
               </div>
 
               <div className="flex items-start gap-3">
-                <ShieldCheck className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <ShieldCheck className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                    Senhas criptografadas e recuperação segura
+                  <div className="text-xs font-bold text-white">
+                    Proteção contra acessos indevidos
                   </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                    Redefinição por e-mail cadastrado e governança exclusiva do Auditor Master para revogações.
+                  <p className="text-xs text-[#B6C7DF] mt-0.5">
+                    Bloqueio após 5 tentativas incorretas com desbloqueio exclusivo pelo Administrador Master e suporte a 2FA.
                   </p>
                 </div>
               </div>
             </div>
           </aside>
 
-          {/* Right Auth Surface */}
-          <main className="lg:col-span-7 w-full max-w-xl mx-auto lg:max-w-none">
-            <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#111A2E] shadow-xl shadow-slate-900/5 dark:shadow-black/35 overflow-hidden">
+          {/* Right Auth Surface (Pure White Elevated Card with Navy/Gold Accents) */}
+          <main className="lg:col-span-7 w-full max-w-xl mx-auto lg:max-w-none flex flex-col justify-center">
+            <div className="rounded-2xl border border-[#D8E1EE] dark:border-[#1E3558] bg-white dark:bg-[#0D1B33] shadow-[0_20px_50px_-28px_rgba(11,31,58,0.28)] dark:shadow-black/45 overflow-hidden">
               <div
-                className="h-[3px] w-full bg-gradient-to-r from-teal-600 via-teal-500 to-sky-500"
+                className="h-[3px] w-full bg-gradient-to-r from-[#0B1F3A] via-[#C89B3C] to-[#0B1F3A]"
                 aria-hidden="true"
               />
 
+              {/* Mobile / Tablet Institutional Navy Header Strip */}
+              <div className="lg:hidden bg-[#0B1F3A] text-white px-5 py-4 border-b border-[#C89B3C]/35">
+                <div className="flex items-center gap-3">
+                  <div className="rounded-lg bg-white/10 border border-[#C89B3C]/40 p-1 shrink-0">
+                    <BrandLogo brand={brand} className="h-9 w-9" showText={false} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-extrabold tracking-tight text-white leading-tight">
+                      APEX Inteligência Empresarial
+                    </div>
+                    <div className="text-[11px] font-semibold text-[#E5BD59] leading-snug">
+                      Plataforma de Gestão Contábil, Fiscal e Financeiro
+                    </div>
+                    <div className="text-[11px] text-[#C8D6EA] mt-0.5">
+                      Acesso seguro para escritório e clientes.
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div className="p-5 sm:p-8">
-                {/* Mobile brand header */}
+                {/* Form Heading & Theme Toggle */}
                 <div className="flex items-center justify-between gap-3 mb-5 lg:mb-6">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="lg:hidden shrink-0">
-                      <BrandLogo brand={brand} className="h-10 w-10" showText={false} />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="lg:hidden text-[11px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-400 truncate">
-                        {officeName || 'APEX Gestão Contábil'}
-                      </div>
-                      <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
-                        {activeHeading.title}
-                      </h2>
-                      <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-1">
-                        {activeHeading.subtitle}
-                      </p>
-                    </div>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-[#0B1F3A] dark:text-white leading-tight">
+                      {activeHeading.title}
+                    </h2>
+                    <p className="text-xs sm:text-[13px] text-[#4A5E7A] dark:text-[#9DB2CE] mt-1">
+                      {activeHeading.subtitle}
+                    </p>
                   </div>
 
                   {onCycleTheme && (
@@ -868,14 +1025,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         themeMode === 'dark' ? 'Escuro' : themeMode === 'light' ? 'Claro' : 'Automático'
                       }`}
                       aria-label="Alternar tema claro e escuro"
-                      className="shrink-0 h-10 w-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer"
+                      className="shrink-0 h-10 w-10 rounded-xl border border-[#D8E1EE] dark:border-[#243B60] bg-[#F7FAFE] dark:bg-[#0B172A] text-[#0B1F3A] dark:text-[#E5BD59] hover:border-[#C89B3C] flex items-center justify-center transition cursor-pointer"
                     >
                       {themeMode === 'dark' ? (
-                        <Moon className="h-4 w-4 text-teal-400" />
+                        <Moon className="h-4 w-4 text-[#E5BD59]" />
                       ) : themeMode === 'light' ? (
-                        <Sun className="h-4 w-4 text-amber-500" />
+                        <Sun className="h-4 w-4 text-[#C89B3C]" />
                       ) : (
-                        <SunMoon className="h-4 w-4 text-teal-600 dark:text-teal-300" />
+                        <SunMoon className="h-4 w-4 text-[#0B1F3A] dark:text-[#E5BD59]" />
                       )}
                     </button>
                   )}
@@ -886,7 +1043,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <div
                     role="tablist"
                     aria-label="Opções de acesso ao sistema"
-                    className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200/80 dark:border-slate-800 mb-6"
+                    className="grid grid-cols-3 gap-1 rounded-xl bg-[#EEF3FA] dark:bg-[#091529] p-1 border border-[#D8E1EE] dark:border-[#1E3558] mb-6"
                   >
                     <button
                       type="button"
@@ -894,10 +1051,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       aria-selected={activeTabKey === 'login'}
                       data-testid="auth-tab-login"
                       onClick={() => switchMode('login')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
                         activeTabKey === 'login'
-                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
+                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
                       }`}
                     >
                       <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -910,10 +1067,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       aria-selected={activeTabKey === 'register'}
                       data-testid="auth-tab-register"
                       onClick={() => switchMode('register')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
                         activeTabKey === 'register'
-                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
+                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
                       }`}
                     >
                       <UserPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -926,10 +1083,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       aria-selected={activeTabKey === 'recover'}
                       data-testid="auth-tab-recover"
                       onClick={() => switchMode('recover')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
                         activeTabKey === 'recover'
-                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
+                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
                       }`}
                     >
                       <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1116,7 +1273,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       type="submit"
                       disabled={loading}
                       data-testid="setup-submit-btn"
-                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                      className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold shadow-sm transition disabled:opacity-60 cursor-pointer"
                     >
                       {loading ? 'Configurando acesso...' : 'Criar Auditor Master e entrar'}
                     </button>
@@ -1229,17 +1386,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       type="submit"
                       disabled={loading}
                       data-testid="login-submit-btn"
-                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                      className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold shadow-sm transition disabled:opacity-60 cursor-pointer"
                     >
                       {loading ? 'Validando credenciais...' : 'Entrar no sistema'}
                     </button>
 
-                    <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="pt-4 border-t border-[#E3EAF4] dark:border-[#1E3558] flex flex-wrap items-center justify-between gap-2 text-xs text-[#4A5E7A] dark:text-[#9DB2CE]">
                       <span>Ainda não possui acesso?</span>
                       <button
                         type="button"
                         onClick={() => switchMode('register')}
-                        className="font-bold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        className="font-bold text-[#0B1F3A] dark:text-[#E5BD59] hover:underline cursor-pointer"
                       >
                         Criar cadastro de usuário
                       </button>
@@ -1990,10 +2147,65 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <button
                       type="submit"
                       disabled={loading}
-                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
+                      className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition disabled:opacity-60 cursor-pointer"
                     >
                       {loading ? 'Salvando senha...' : 'Salvar nova senha e entrar'}
                     </button>
+                  </form>
+                )}
+
+                {/* ==================== TWO-FACTOR AUTHENTICATION (2FA) ==================== */}
+                {!isSetup && mode === 'two_factor' && twoFactorUser && (
+                  <form onSubmit={handleTwoFactorVerify} className="space-y-4">
+                    <div className="rounded-xl border border-[#DCE5F2] dark:border-[#1E3558] bg-[#F7FAFE] dark:bg-[#091529] px-3.5 py-3 text-xs space-y-1">
+                      <div className="font-bold text-[#0B1F3A] dark:text-white">
+                        Verificação em 2 etapas ({twoFactorChannel === 'email' ? 'E-mail' : 'Celular'})
+                      </div>
+                      <div className="text-[#4A5E7A] dark:text-[#9DB2CE]">
+                        Enviamos um código de 6 dígitos para <strong>{twoFactorDestination}</strong>.
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="two-factor-code" className={LABEL_CLASS}>
+                        Código de verificação (6 dígitos) *
+                      </label>
+                      <input
+                        id="two-factor-code"
+                        data-testid="login-2fa-code-input"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={twoFactorCode}
+                        onChange={(e) => setTwoFactorCode(e.target.value.replace(/\D/g, ''))}
+                        placeholder="000000"
+                        className={`${INPUT_CLASS} font-mono tracking-[0.35em] text-center text-base font-bold`}
+                        required
+                      />
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTwoFactorUser(null);
+                          setTwoFactorChallengeId('');
+                          switchMode('login');
+                        }}
+                        className="sm:w-auto min-h-[44px] rounded-xl border border-[#CBD7E8] dark:border-[#243B60] px-4 py-2.5 text-xs font-bold text-[#4A5E7A] dark:text-[#9DB2CE] hover:bg-[#F4F7FC] dark:hover:bg-[#132542] transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowLeft className="h-3.5 w-3.5" />
+                        Voltar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        data-testid="login-2fa-submit-btn"
+                        className="flex-1 min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition disabled:opacity-60 cursor-pointer"
+                      >
+                        {loading ? 'Validando código...' : 'Confirmar código e entrar'}
+                      </button>
+                    </div>
                   </form>
                 )}
               </div>

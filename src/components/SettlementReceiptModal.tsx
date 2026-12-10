@@ -285,6 +285,12 @@ export function SettlementReceiptModal({
                 <span className="text-slate-500 dark:text-slate-400">Forma: </span>
                 <strong className="text-slate-900 dark:text-white">{context.forma}</strong>
               </div>
+              {context.settledBy && (
+                <div className="sm:col-span-2" data-testid="settlement-receipt-settled-by">
+                  <span className="text-slate-500 dark:text-slate-400">Baixado por: </span>
+                  <strong className="text-slate-900 dark:text-white">{context.settledBy}</strong>
+                </div>
+              )}
             </div>
 
             {context.remainingAfter > 0 && (

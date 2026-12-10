@@ -82,6 +82,10 @@ import {
 import { countPendingExternalUserRequests } from './utils/externalUserOnboarding';
 import { resolvePostLoginMainView } from './utils/loginAccess';
 import {
+  recordFailedLoginAttempt,
+  resetFailedLoginAttemptsOnSuccess,
+} from './utils/authSecurity';
+import {
   AUTH_STORAGE_KEY,
   buildBackupJson,
   deleteStoredBlob,
@@ -312,6 +316,7 @@ const FIN_SUB_TITLES: Record<FinanceSubView, string> = {
   receber: 'Contas a Receber',
   pagar: 'Contas a Pagar',
   planos: 'Planos e Contratos',
+  conciliacao: 'Empresas & Conciliação',
 };
 
 export default function App() {
@@ -1623,6 +1628,57 @@ export default function App() {
     setUserMutationVersion((v) => v + 1);
   };
 
+  const handleRecordFailedLogin = (userId: string) => {
+    const res = recordFailedLoginAttempt({
+      authUsers,
+      team: stateRef.current.team,
+      userId,
+    });
+    saveAuthUsers(res.nextAuthUsers);
+    setAuthUsers(res.nextAuthUsers);
+    setState((prev) => {
+      const next: AppState = {
+        ...prev,
+        team: res.nextTeam,
+        audit: res.locked
+          ? [
+              {
+                id: uid(),
+                q: 'Sistema de Segurança',
+                a: `Bloqueou usuário (${userId}) após 5 tentativas incorretas de login (desbloqueio exclusivo pelo Auditor Master)`,
+                t: Date.now(),
+              },
+              ...prev.audit,
+            ]
+          : prev.audit,
+      };
+      saveAppState(next);
+      return next;
+    });
+    setUserMutationVersion((v) => v + 1);
+    return {
+      lockedNow: res.locked,
+      remainingAttempts: res.remainingAttempts,
+      failedCount: res.attempts,
+    };
+  };
+
+  const handleResetFailedLogin = (userId: string) => {
+    const res = resetFailedLoginAttemptsOnSuccess({
+      authUsers,
+      team: stateRef.current.team,
+      userId,
+    });
+    if (!res.changed) return;
+    saveAuthUsers(res.nextAuthUsers);
+    setAuthUsers(res.nextAuthUsers);
+    setState((prev) => {
+      const next: AppState = { ...prev, team: res.nextTeam };
+      saveAppState(next);
+      return next;
+    });
+  };
+
   const handleLoginSuccess = (user: LocalUser) => {
     const matched = stateRef.current.team.find(
       (m) => m.id === user.id || m.user.toLowerCase() === user.user.toLowerCase(),
@@ -2210,6 +2266,8 @@ export default function App() {
           onCycleTheme={handleCycleTheme}
           onCreateFirstAdmin={handleCreateFirstAdmin}
           onLoginSuccess={handleLoginSuccess}
+          onRecordFailedLogin={handleRecordFailedLogin}
+          onResetFailedLogin={handleResetFailedLogin}
           onCompletePasswordReset={handleCompletePasswordReset}
           onRequestPasswordRevocation={handleRequestPasswordRevocation}
           onRegisterNewUserRequest={handleRegisterNewUserRequest}
@@ -2831,6 +2889,9 @@ export default function App() {
               [
                 ['receber', 'Contas a Receber'],
                 ['pagar', 'Contas a Pagar'],
+                ...(!isCompanyRestricted
+                  ? ([['conciliacao', 'Empresas & Conciliação']] as const)
+                  : []),
               ] as const
             ).map(([id, label]) => {
               const active = effectiveMainView === 'fin' && finSub === id;
@@ -3647,6 +3708,7 @@ export default function App() {
               state={effectiveViewState}
               subView={finSub}
               activeClientId={effectiveActiveClientId}
+              actorName={activeActorLabel}
               onSelectActiveClient={(cid) => {
                 if (isCompanyRestricted) return;
                 setActiveClientId(cid);
@@ -3673,6 +3735,12 @@ export default function App() {
                 setRequestedClientFichaTab('planos_contratos');
                 setRequestedContractClientId(clientId);
                 navigate('gestao', undefined, 'clientes');
+              }}
+              onOpenClientArea={(clientId) => {
+                setSelectedAreaClientId(clientId);
+                setActiveClientId(clientId);
+                setAreaRequestedSubTab('painel_financeiro');
+                navigate('area');
               }}
               onOpenSettings={
                 canSeeSettings
@@ -3855,6 +3923,7 @@ export default function App() {
               requestedSubTab={areaRequestedSubTab}
               actorName={activeActorLabel}
               currentUserRole={effectiveRole}
+              isCompanyRestricted={isCompanyRestricted}
               canDelete={canDelete}
               driveUser={driveUser}
               hasDriveToken={hasDriveToken}

@@ -339,6 +339,8 @@ export interface PartialSettlement {
   robs?: string;
   rnum?: string;
   rdoc?: string;
+  baixadoPor?: string;
+  baixadoEmIso?: string;
 }
 
 export interface ReceiptPayerOverride {
@@ -381,6 +383,8 @@ export interface LedgerEntry {
   robs?: string;
   rdoc?: string;
   baixas?: PartialSettlement[];
+  baixadoPor?: string;
+  baixadoEmIso?: string;
   /** Marks an internal intercompany operation between APEX (as client company) and APEX (as accounting office). */
   operacaoInterna?: boolean;
   /** Links the paired receivable <-> payable counterpart for APEX intercompany accounting service charges. */
@@ -973,6 +977,11 @@ export interface TeamMember {
   empresaId?: string;
   allowedModules?: SystemModuleKey[];
   ativo?: boolean;
+  failedLoginAttempts?: number;
+  lockedByFailedAttempts?: boolean;
+  lockedAt?: number;
+  twoFactorEnabled?: boolean;
+  twoFactorChannel?: PasswordRecoveryChannel;
   isAccountant?: boolean;
   crc?: string;
   accountantDefault?: boolean;
@@ -1908,9 +1917,27 @@ export interface BookkeepingEntry {
   anexoNome?: string;
   anexoUrl?: string;
   modelo?: boolean;
+  billId?: string;
+  settlementId?: string;
+  intercompanyOpId?: string;
+  baixadoPor?: string;
+  baixadoEmIso?: string;
 }
 
 export type ClientFinancialBillType = 'pagar' | 'receber';
+
+export interface ClientBillSettlement {
+  id: string;
+  data: string;
+  valor: number;
+  forma?: string;
+  obs?: string;
+  cashEntryId?: string;
+  syncedFromIntercompany?: boolean;
+  baixadoPor?: string;
+  baixadoEmIso?: string;
+  reciboNumero?: string;
+}
 
 export interface ClientFinancialBill {
   id: string;
@@ -1918,14 +1945,26 @@ export interface ClientFinancialBill {
   tipo: ClientFinancialBillType;
   descricao: string;
   contraparte?: string;
+  contraparteDoc?: string;
+  contraparteClienteId?: string;
+  contraparteFornecedorId?: string;
+  contraparteEmpresaId?: string;
+  intercompanyOpId?: string;
+  linkedBillId?: string;
   categoria: string;
   valor: number;
+  valorPago?: number;
+  baixas?: ClientBillSettlement[];
   vencimento: string;
   pagoEm?: string | null;
+  baixadoPor?: string;
+  baixadoEmIso?: string;
+  canceladoEm?: string | null;
+  motivoCancelamento?: string;
   formaPagamento?: string;
   documentoRef?: string;
   observacoes?: string;
-  origem?: 'empresa' | 'escritorio';
+  origem?: 'empresa' | 'escritorio' | 'interempresa';
   criadoPor?: string;
   atualizadoEm?: string;
   cashEntryId?: string;
@@ -2792,6 +2831,11 @@ export interface LocalUser {
   allowedModules?: SystemModuleKey[];
   ativo?: boolean;
   mustChangePassword?: boolean;
+  failedLoginAttempts?: number;
+  lockedByFailedAttempts?: boolean;
+  lockedAt?: number;
+  twoFactorEnabled?: boolean;
+  twoFactorChannel?: PasswordRecoveryChannel;
   permissions?: Partial<StaffPermissions>;
   salt: string;
   h: string;
@@ -2826,7 +2870,7 @@ export type ApoioSubView =
   | 'modelos'
   | 'calculadoras'
   | 'agenda';
-export type FinanceSubView = 'receber' | 'pagar' | 'planos';
+export type FinanceSubView = 'receber' | 'pagar' | 'planos' | 'conciliacao';
 export type ManagementSubView =
   | 'clientes'
   | 'planos'
@@ -2836,13 +2880,17 @@ export type ManagementSubView =
   | 'checklist'
   | 'acessos';
 export type ClientAreaSubView =
+  | 'painel_financeiro'
+  | 'contas_receber'
+  | 'contas_pagar'
+  | 'escrituracao'
+  | 'clientes'
+  | 'fornecedores'
+  | 'relatorios_fin'
   | 'docs'
   | 'guias'
   | 'planos_contratos'
   | 'espelho'
-  | 'escrituracao'
-  | 'clientes'
-  | 'fornecedores'
   | 'todos'
   | 'rh'
   | 'emissoes'

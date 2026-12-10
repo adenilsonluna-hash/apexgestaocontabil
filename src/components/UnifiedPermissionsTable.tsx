@@ -1,13 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import {
   Building2,
+  Lock,
   Power,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Unlock,
 } from 'lucide-react';
-import { Client, TeamMember, UserRole } from '../types/apex';
+import { Client, LocalUser, TeamMember, UserRole } from '../types/apex';
+import { isUserLockedByFailedAttempts } from '../utils/authSecurity';
 import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
 import {
   resolveUserCompanyBinding,
@@ -18,21 +21,27 @@ import {
 
 interface UnifiedPermissionsTableProps {
   team: TeamMember[];
+  authUsers?: LocalUser[];
   clients: Client[];
   officeName: string;
   canManage: boolean;
+  isRealMaster?: boolean;
   onEditUser: (member: TeamMember) => void;
   onToggleUserActive: (member: TeamMember) => void;
+  onUnlockUser?: (member: TeamMember) => void;
   onDeleteUser: (member: TeamMember) => void;
 }
 
 export const UnifiedPermissionsTable: React.FC<UnifiedPermissionsTableProps> = ({
   team,
+  authUsers = [],
   clients,
   officeName,
   canManage,
+  isRealMaster = false,
   onEditUser,
   onToggleUserActive,
+  onUnlockUser,
   onDeleteUser,
 }) => {
   const [search, setSearch] = useState('');
@@ -223,6 +232,12 @@ export const UnifiedPermissionsTable: React.FC<UnifiedPermissionsTableProps> = (
                   const isActive = member.ativo !== false;
                   const isMaster = member.papel === 'auditor';
                   const isLastActiveMaster = isMaster && isActive && activeMasterCount <= 1;
+                  const linkedAuth = authUsers.find(
+                    (u) =>
+                      u.id === member.id ||
+                      u.user.trim().toLowerCase() === member.user.trim().toLowerCase(),
+                  );
+                  const isLockedByAttempts = isUserLockedByFailedAttempts(linkedAuth, member);
 
                   return (
                     <tr
@@ -289,27 +304,56 @@ export const UnifiedPermissionsTable: React.FC<UnifiedPermissionsTableProps> = (
                       </td>
 
                       <td className="py-3 px-3 align-top whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold">
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              isActive ? 'bg-emerald-500' : 'bg-slate-400'
-                            }`}
-                          />
-                          <span
-                            className={
-                              isActive
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-slate-500 dark:text-slate-400'
-                            }
-                          >
-                            {isActive ? 'Ativo' : 'Inativo'}
+                        <div className="flex flex-col gap-1">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold">
+                            <span
+                              className={`h-2 w-2 rounded-full ${
+                                isLockedByAttempts
+                                  ? 'bg-rose-600'
+                                  : isActive
+                                    ? 'bg-emerald-500'
+                                    : 'bg-slate-400'
+                              }`}
+                            />
+                            <span
+                              className={
+                                isLockedByAttempts
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : isActive
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                              }
+                            >
+                              {isLockedByAttempts
+                                ? 'Bloqueado (5 tentativas)'
+                                : isActive
+                                  ? 'Ativo'
+                                  : 'Inativo'}
+                            </span>
                           </span>
-                        </span>
+                          {member.twoFactorEnabled && (
+                            <span className="text-[10px] font-bold text-[#9A6F10] dark:text-[#E5BD59] inline-flex items-center gap-1">
+                              <Lock className="h-2.5 w-2.5" />
+                              2FA ativo
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {canManage && (
                         <td className="py-3 px-4 align-top text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {isLockedByAttempts && isRealMaster && onUnlockUser && (
+                              <button
+                                type="button"
+                                data-testid={`btn-unlock-user-${member.user}`}
+                                onClick={() => onUnlockUser(member)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/70 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition cursor-pointer whitespace-nowrap"
+                              >
+                                <Unlock className="h-3 w-3" />
+                                <span>Desbloquear</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               data-testid={`user-edit-${member.user}`}

@@ -371,6 +371,8 @@ export const getEntryRealizedEntries = (entry: LedgerEntry): PartialSettlement[]
         rnum: entry.rnum,
         robs: entry.robs,
         rdoc: entry.rdoc,
+        baixadoPor: entry.baixadoPor,
+        baixadoEmIso: entry.baixadoEmIso,
       },
     ];
   }
@@ -406,6 +408,8 @@ export const applyEntrySettlement = (
     ...(settlement.rnum ? { rnum: settlement.rnum } : {}),
     ...(settlement.robs ? { robs: settlement.robs } : {}),
     ...(settlement.rdoc ? { rdoc: settlement.rdoc } : {}),
+    ...(settlement.baixadoPor ? { baixadoPor: settlement.baixadoPor } : {}),
+    ...(settlement.baixadoEmIso ? { baixadoEmIso: settlement.baixadoEmIso } : {}),
   };
 };
 
@@ -418,6 +422,8 @@ export const removeEntrySettlement = (entry: LedgerEntry, settlementId: string):
       baixas: undefined,
       pago: null,
       forma: null,
+      baixadoPor: undefined,
+      baixadoEmIso: undefined,
     };
   }
   const paidTotal = Math.min(roundCurrency(entry.valor), sumValues(nextBaixas));
@@ -433,6 +439,8 @@ export const removeEntrySettlement = (entry: LedgerEntry, settlementId: string):
     rnum: last.rnum,
     robs: last.robs,
     rdoc: last.rdoc,
+    baixadoPor: last.baixadoPor,
+    baixadoEmIso: last.baixadoEmIso,
   };
 };
 

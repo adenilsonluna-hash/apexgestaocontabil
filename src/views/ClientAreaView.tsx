@@ -1,6 +1,9 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownCircle,
   ArrowLeftRight,
+  ArrowUpCircle,
+  BarChart3,
   BookOpen,
   CheckCircle2,
   ExternalLink,
@@ -23,6 +26,7 @@ import {
   Upload,
   UserPlus,
   Users,
+  Wallet,
 } from 'lucide-react';
 import {
   AccountingSubView,
@@ -76,10 +80,12 @@ import { downloadDocumentWithRecovery } from '../utils/documentRecovery';
 import { BrandCustomizationModal } from '../components/BrandCustomizationModal';
 import { BrandLogo } from '../components/BrandLogo';
 import { ClientRadarHub } from '../components/ClientRadarHub';
+import { ClientFinancialHubDashboard } from '../components/ClientFinancialHubDashboard';
 import { ClientFinancialPortalWorkspace } from '../components/ClientFinancialPortalWorkspace';
 import { ClientReceivedQuotesSection } from '../components/ClientReceivedQuotesSection';
 import { CompanyCustomersWorkspace } from '../components/CompanyCustomersWorkspace';
 import { SuppliersWorkspace } from '../components/SuppliersWorkspace';
+import { UnifiedReportsCenterPanel } from '../components/UnifiedReportsCenterPanel';
 import { resolveCompanyCustomersForCompany } from '../utils/companyCustomers';
 import {
   DEFAULT_RADAR_CURATION_CATALOG,
@@ -105,6 +111,7 @@ interface ClientAreaViewProps {
   requestedSubTab?: ClientAreaSubView;
   actorName?: string;
   currentUserRole?: UserRole;
+  isCompanyRestricted?: boolean;
   canDelete: boolean;
   driveUser?: GoogleDriveUser | null;
   hasDriveToken?: boolean;
@@ -126,6 +133,7 @@ export function ClientAreaView({
   requestedSubTab,
   actorName = 'Equipe APEX',
   currentUserRole = 'auditor',
+  isCompanyRestricted = false,
   canDelete,
   hasDriveToken = false,
   onOpenClientDriveModal,
@@ -142,7 +150,9 @@ export function ClientAreaView({
   const today = todayIso();
   const quickFileInputRef = useRef<HTMLInputElement>(null);
 
-  const [subTab, setSubTab] = useState<ClientAreaSubView>(requestedSubTab || 'docs');
+  const [subTab, setSubTab] = useState<ClientAreaSubView>(
+    requestedSubTab || (isCompanyRestricted ? 'painel_financeiro' : 'painel_financeiro'),
+  );
 
   useEffect(() => {
     if (requestedSubTab) {
@@ -891,12 +901,65 @@ export function ClientAreaView({
     );
   };
 
+  const companyReceivablesCount = (isolatedClientState.clientFinancialBills || []).filter(
+    (b) => b.cli === client.id && b.tipo === 'receber' && !b.canceladoEm,
+  ).length;
+  const companyPayablesCount = (isolatedClientState.clientFinancialBills || []).filter(
+    (b) => b.cli === client.id && b.tipo === 'pagar' && !b.canceladoEm,
+  ).length;
+
   const areaModules: Array<{
     id: ClientAreaSubView;
     label: string;
     subtitle: string;
     icon: typeof FileText;
   }> = [
+    {
+      id: 'painel_financeiro',
+      label: 'Painel Financeiro',
+      subtitle: '12 indicadores · Previsto × Realizado',
+      icon: Wallet,
+    },
+    {
+      id: 'contas_receber',
+      label: 'Contas a Receber',
+      subtitle: `${companyReceivablesCount} título(s) da empresa`,
+      icon: ArrowUpCircle,
+    },
+    {
+      id: 'contas_pagar',
+      label: 'Contas a Pagar',
+      subtitle: `${companyPayablesCount} obrigação(ões) da empresa`,
+      icon: ArrowDownCircle,
+    },
+    {
+      id: 'escrituracao',
+      label: 'Fluxo de Caixa',
+      subtitle: `${(isolatedClientState.bookkeepingEntries || []).length} movimentação(ões)`,
+      icon: ArrowLeftRight,
+    },
+    {
+      id: 'clientes',
+      label: 'Clientes',
+      subtitle: `${companyCustomersCount} cadastrado(s) · ${
+        (clientPortalPerms.clientes ?? true) ? 'Liberado no Portal' : 'Somente escritório'
+      }`,
+      icon: Users,
+    },
+    {
+      id: 'fornecedores',
+      label: 'Fornecedores',
+      subtitle: `${(isolatedClientState.suppliers || []).length} cadastrado(s) · ${
+        clientPortalPerms.fornecedores ? 'Liberado no Portal' : 'Somente escritório'
+      }`,
+      icon: Truck,
+    },
+    {
+      id: 'relatorios_fin',
+      label: 'Relatórios Financeiros',
+      subtitle: 'Demonstrativos e PDF exclusivo',
+      icon: BarChart3,
+    },
     {
       id: 'docs',
       label: 'Documentos',
@@ -924,28 +987,6 @@ export function ClientAreaView({
       label: 'Raio-X da Empresa',
       subtitle: 'Visão 360°, balanço e pendências',
       icon: Eye,
-    },
-    {
-      id: 'escrituracao',
-      label: 'Fluxo de Caixa',
-      subtitle: `${(isolatedClientState.bookkeepingEntries || []).length} lançamento(s) da empresa`,
-      icon: ArrowLeftRight,
-    },
-    {
-      id: 'clientes',
-      label: 'Clientes',
-      subtitle: `${companyCustomersCount} cadastrado(s) · ${
-        (clientPortalPerms.clientes ?? true) ? 'Liberado no Portal' : 'Somente escritório'
-      }`,
-      icon: Users,
-    },
-    {
-      id: 'fornecedores',
-      label: 'Fornecedores',
-      subtitle: `${(isolatedClientState.suppliers || []).length} cadastrado(s) · ${
-        clientPortalPerms.fornecedores ? 'Liberado no Portal' : 'Somente escritório'
-      }`,
-      icon: Truck,
     },
     {
       id: 'emissoes',
@@ -993,21 +1034,36 @@ export function ClientAreaView({
                 className="h-12 w-12 shrink-0"
               />
               <div className="min-w-0 flex-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-[#0F766E] dark:text-[#5EEAD4]">
-                  Empresa / Cliente em Gestão
-                  <select
-                    aria-label="Selecionar empresa na Área do Cliente"
-                    value={client.id}
-                    onChange={(e) => onSelectClient(e.target.value)}
-                    className="mt-1 block w-full rounded-xl border border-[#CBD5E1] dark:border-white/18 bg-white dark:bg-[#0A1E3E] px-3 py-2 text-sm font-extrabold text-[#0F172A] dark:text-white focus:border-[#0D9488] dark:focus:border-[#2DD4BF]"
-                  >
-                    {state.c.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.nome}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {isCompanyRestricted ? (
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F766E] dark:text-[#5EEAD4]">
+                      Área Exclusiva da Empresa
+                    </div>
+                    <div
+                      data-testid="client-area-locked-company-name"
+                      className="mt-0.5 text-base font-extrabold text-[#0F172A] dark:text-white truncate"
+                    >
+                      {client.nome}
+                    </div>
+                  </div>
+                ) : (
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-[#0F766E] dark:text-[#5EEAD4]">
+                    Empresa / Cliente em Gestão
+                    <select
+                      aria-label="Selecionar empresa na Área do Cliente"
+                      data-testid="client-area-company-select"
+                      value={client.id}
+                      onChange={(e) => onSelectClient(e.target.value)}
+                      className="mt-1 block w-full rounded-xl border border-[#CBD5E1] dark:border-white/18 bg-white dark:bg-[#0A1E3E] px-3 py-2 text-sm font-extrabold text-[#0F172A] dark:text-white focus:border-[#0D9488] dark:focus:border-[#2DD4BF]"
+                    >
+                      {state.c.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.nome}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[#475569] dark:text-[#C2D4EC]">
                   {formatSloganText(client.brand?.slogan, client.brand?.sloganCase) && (
                     <span className="font-bold text-[#0F766E] dark:text-[#F5D67B]">
@@ -1021,6 +1077,7 @@ export function ClientAreaView({
               </div>
             </div>
 
+            {!isCompanyRestricted && (
             <div className="flex flex-wrap items-center gap-2 2xl:justify-end">
               <button
                 type="button"
@@ -1151,6 +1208,7 @@ export function ClientAreaView({
                 </span>
               )}
             </div>
+            )}
           </div>
         </div>
 
@@ -1241,7 +1299,8 @@ export function ClientAreaView({
             </div>
           </div>
 
-          {/* Row 1.5: Client self-issuance assignment controls */}
+          {/* Row 1.5: Client self-issuance assignment controls (office staff only) */}
+          {!isCompanyRestricted && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
               <span className="font-extrabold text-[#0A1D3B] dark:text-[#F1F5FB]">
@@ -1335,6 +1394,7 @@ export function ClientAreaView({
               </button>
             )}
           </div>
+          )}
 
           {/* Row 2: Unified Architectural Module Navigation */}
           <div
@@ -1466,10 +1526,70 @@ export function ClientAreaView({
         />
       )}
 
+      {subTab === 'painel_financeiro' && (
+        <ClientFinancialHubDashboard
+          client={client}
+          state={isolatedClientState}
+          onNavigateTab={(tab) => setSubTab(tab)}
+        />
+      )}
+
+      {subTab === 'contas_receber' && (
+        <ClientFinancialPortalWorkspace
+          client={client}
+          state={isolatedClientState}
+          registeredCompanies={state.c}
+          isCompanyRestricted={isCompanyRestricted}
+          actorName={actorName}
+          mode="contas_receber"
+          canCreate
+          canEdit
+          canDelete={canDelete}
+          canSyncCashFlow
+          onUpdateState={onUpdateState}
+          onPreviewFile={onPreviewFile}
+          onNotify={onNotify}
+        />
+      )}
+
+      {subTab === 'contas_pagar' && (
+        <ClientFinancialPortalWorkspace
+          client={client}
+          state={isolatedClientState}
+          registeredCompanies={state.c}
+          isCompanyRestricted={isCompanyRestricted}
+          actorName={actorName}
+          mode="contas_pagar"
+          canCreate
+          canEdit
+          canDelete={canDelete}
+          canSyncCashFlow
+          onUpdateState={onUpdateState}
+          onPreviewFile={onPreviewFile}
+          onNotify={onNotify}
+        />
+      )}
+
+      {subTab === 'relatorios_fin' && (
+        <UnifiedReportsCenterPanel
+          mode="portal"
+          state={isolatedClientState}
+          activeClient={client}
+          actorName={actorName}
+          canDownload
+          onUpdateState={onUpdateState}
+          onPreviewFile={onPreviewFile}
+          onNotify={onNotify}
+        />
+      )}
+
       {subTab === 'escrituracao' && (
         <ClientFinancialPortalWorkspace
           client={client}
           state={isolatedClientState}
+          registeredCompanies={state.c}
+          isCompanyRestricted={isCompanyRestricted}
+          actorName={actorName}
           mode="entradas_saidas"
           canCreate
           canEdit

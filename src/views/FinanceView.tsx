@@ -3,12 +3,14 @@ import {
   ArrowRight,
   BellRing,
   Building2,
+  Eye,
   FileText,
   Hash,
   Lock,
   Plus,
   ReceiptText,
   RefreshCw,
+  Send,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
@@ -90,6 +92,7 @@ import { resolveDocumentAccountant } from '../utils/accountants';
 import { generateContractPdf } from '../utils/contractGeneratorPdf';
 import { buildContractDocument, createDefaultContractFormData } from '../utils/contractTemplates';
 import { generateDigitalSignatureAuditPdf } from '../utils/digitalSignaturePdf';
+import { generateFinancialTitlePdf } from '../utils/pdfReceipt';
 import { blobToUint8Array } from '../utils/pdfSignatureStamp';
 import { storeUploadedBlob, triggerDownload } from '../utils/storage';
 import {
@@ -114,6 +117,7 @@ import { PlansAndContractsWorkspace } from '../components/PlansAndContractsWorks
 import { persistA3PlacementInState } from '../utils/a3PlacementCoords';
 import { TypedDocumentInput, TypedPhoneInput } from '../components/MaskedInputs';
 import { PreviewTarget } from '../components/FilePreviewModal';
+import { FinancialSendModal, FinancialSendPayload } from '../components/FinancialSendModal';
 import { ConfirmDeleteModal, Modal } from '../components/Modal';
 import { KpiCard, StatusLabel } from '../components/StatusBadge';
 import { useConfirmAction } from '../components/ConfirmDialogContext';
@@ -128,15 +132,18 @@ import {
 } from '../utils/documentSignaturePipeline';
 import {
   buildSettlementReceiptContextFromLedger,
+  generateSettlementReceiptPdf,
   resolveNextOfficeReceiptNumber,
   SettlementReceiptContext,
 } from '../utils/settlementReceipt';
 import { UnifiedReportModal } from '../components/UnifiedReportModal';
+import { MasterFinancialReconciliationPanel } from '../components/MasterFinancialReconciliationPanel';
 
 interface FinanceViewProps {
   state: AppState;
   subView: FinanceSubView;
   activeClientId?: string;
+  actorName?: string;
   onSelectActiveClient?: (clientId: string) => void;
   onClearActiveClient?: () => void;
   canDelete: boolean;
@@ -144,6 +151,7 @@ interface FinanceViewProps {
   onClearContractFilter: () => void;
   onSelectContractParcels: (contractId: string) => void;
   onOpenClientContracts?: (clientId: string) => void;
+  onOpenClientArea?: (clientId: string) => void;
   onSyncFileToClientDrive?: ClientDriveSyncHandler;
   onOpenSettings?: () => void;
   onUpdateState: (updater: (prev: AppState) => AppState, auditAction?: string) => void;
@@ -155,6 +163,7 @@ export function FinanceView({
   state,
   subView,
   activeClientId = '',
+  actorName,
   onSelectActiveClient,
   onClearActiveClient,
   canDelete,
@@ -162,6 +171,7 @@ export function FinanceView({
   onClearContractFilter,
   onSelectContractParcels,
   onOpenClientContracts,
+  onOpenClientArea,
   onSyncFileToClientDrive,
   onOpenSettings,
   onUpdateState,
@@ -170,6 +180,8 @@ export function FinanceView({
 }: FinanceViewProps) {
   const { confirmAction } = useConfirmAction();
   const today = todayIso();
+  const effectiveActorName =
+    actorName?.trim() || state.config.prest.contador || state.config.prest.nome || 'Equipe APEX';
 
   // Ledger filters
   const [searchQ, setSearchQ] = useState('');
@@ -210,6 +222,7 @@ export function FinanceView({
   const [settleEntry, setSettleEntry] = useState<LedgerEntry | null>(null);
   const [historyEntryId, setHistoryEntryId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ label: string; onConfirm: () => void } | null>(null);
+  const [sendModalPayload, setSendModalPayload] = useState<FinancialSendPayload | null>(null);
 
   // Form states for entry modal
   const [fDesc, setFDesc] = useState('');
@@ -851,6 +864,8 @@ export function FinanceView({
               valor: numericVal,
               forma: fForma || PAYMENT_METHODS[0],
               rnum: assignedReceiptNo,
+              baixadoPor: effectiveActorName,
+              baixadoEmIso: new Date().toISOString(),
               ...(fObs.trim() ? { robs: fObs.trim() } : {}),
             }),
           );
@@ -916,6 +931,165 @@ export function FinanceView({
     setReceiptModalState({ context: ctx, justSettled: false });
   };
 
+  const buildLedgerTitlePdf = (entry: LedgerEntry) => {
+    const isRec = entry.tipo === 'r';
+    const paid = getEntryPaidAmount(entry);
+    const remaining = getEntryRemainingAmount(entry);
+    const realized = getEntryRealizedEntries(entry);
+    const lastSettledBy = realized[realized.length - 1]?.baixadoPor || entry.baixadoPor;
+    const st = getEntryStatus(entry, today);
+    const statusText =
+      st === 'pago'
+        ? isRec
+          ? 'Recebido'
+          : 'Pago'
+        : st === 'parcial'
+          ? 'Parcial'
+          : st === 'vencido'
+            ? 'Vencido'
+            : 'Em aberto';
+    const clientObj = entry.cli ? state.c.find((c) => c.id === entry.cli) : undefined;
+    const ownerCompany = !isRec ? clientObj || selfOfficeClient : selfOfficeClient;
+    const counterpartyName = isRec
+      ? clientObj?.nome || entry.avulsoPagador?.nome || 'Pagador avulso'
+      : entry.forn || 'Fornecedor / Beneficiário';
+    const counterpartyDoc = isRec
+      ? clientObj?.doc || entry.avulsoPagador?.doc
+      : entry.fornDoc;
+
+    return generateFinancialTitlePdf({
+      direction: isRec ? 'receber' : 'pagar',
+      companyName: ownerCompany?.nome || state.config.prest.nome || 'APEX Inteligência Empresarial',
+      companyDoc: ownerCompany?.doc || state.config.prest.cpf,
+      companyContact:
+        [ownerCompany?.tel || state.config.prest.contato, ownerCompany?.email || state.config.prest.email]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+      counterpartyName,
+      counterpartyDoc,
+      description: entry.desc,
+      category: entry.categoria,
+      documentoRef: entry.documentoRef,
+      dueDate: entry.venc,
+      totalAmount: entry.valor,
+      paidAmount: paid,
+      remainingAmount: remaining,
+      statusLabel: statusText,
+      paymentMethod: entry.forma || undefined,
+      pixType: isRec ? entry.pixTipo || state.config.prest.pixTipo : undefined,
+      pixKey: isRec ? entry.pixChave || state.config.prest.pixChave : undefined,
+      notes: entry.observacoes || entry.robs,
+      settledBy: lastSettledBy,
+      settledDate: entry.pago,
+    });
+  };
+
+  const handlePreviewLedgerPdf = async (entry: LedgerEntry) => {
+    try {
+      const { blob, filename } = buildLedgerTitlePdf(entry);
+      const url = URL.createObjectURL(blob);
+      if (onPreviewFile) {
+        onPreviewFile({ mode: 'preview', name: filename, url, blob });
+      } else {
+        await triggerDownload(filename, blob);
+      }
+    } catch {
+      onNotify('Não foi possível gerar o PDF deste lançamento.');
+    }
+  };
+
+  const handleDownloadLedgerPdf = async (entry: LedgerEntry) => {
+    try {
+      const { blob, filename } = buildLedgerTitlePdf(entry);
+      await triggerDownload(filename, blob);
+    } catch {
+      onNotify('Não foi possível baixar o PDF deste lançamento.');
+    }
+  };
+
+  const handleOpenSendLedgerModal = (entry: LedgerEntry) => {
+    const isRec = entry.tipo === 'r';
+    const paid = getEntryPaidAmount(entry);
+    const remaining = getEntryRemainingAmount(entry);
+    const realized = getEntryRealizedEntries(entry);
+    const lastSettledBy = realized[realized.length - 1]?.baixadoPor || entry.baixadoPor;
+    const st = getEntryStatus(entry, today);
+    const clientObj = entry.cli ? state.c.find((c) => c.id === entry.cli) : undefined;
+    const ownerCompany = !isRec ? clientObj || selfOfficeClient : selfOfficeClient;
+    const counterpartyName = isRec
+      ? clientObj?.nome || entry.avulsoPagador?.nome || 'Pagador avulso'
+      : entry.forn || 'Fornecedor / Beneficiário';
+    const counterpartyPhone = isRec ? clientObj?.tel || entry.avulsoPagador?.tel : undefined;
+    const counterpartyEmail = isRec ? clientObj?.email || entry.avulsoPagador?.email : undefined;
+    const isSettled = st === 'pago' || realized.length > 0;
+    const statusText =
+      st === 'pago'
+        ? isRec
+          ? `Recebido (${formatDate(entry.pago || '')})`
+          : `Pago (${formatDate(entry.pago || '')})`
+        : st === 'parcial'
+          ? `Parcial (${brl(paid)} de ${brl(entry.valor)})`
+          : st === 'vencido'
+            ? 'Vencido'
+            : 'Em aberto';
+
+    setSendModalPayload({
+      kind: st === 'pago' ? 'recibo' : isRec ? 'cobranca' : 'pagamento',
+      title:
+        st === 'pago'
+          ? isRec
+            ? 'Recibo de Recebimento'
+            : 'Recibo de Conta Paga'
+          : isRec
+            ? 'Conta a Receber'
+            : 'Conta a Pagar',
+      companyName: ownerCompany?.nome || state.config.prest.nome || 'APEX Inteligência Empresarial',
+      counterpartyName,
+      counterpartyPhone,
+      counterpartyEmail,
+      description: entry.desc,
+      amount: entry.valor,
+      paidAmount: paid,
+      remainingAmount: remaining,
+      dueDate: entry.venc,
+      paidDate: entry.pago,
+      statusLabel: statusText,
+      forma: entry.forma || undefined,
+      documentoRef: entry.documentoRef,
+      pixKey: isRec ? entry.pixChave || state.config.prest.pixChave : undefined,
+      pixType: isRec ? entry.pixTipo || state.config.prest.pixTipo : undefined,
+      settledBy: lastSettledBy,
+      onPreviewPdf: async () => {
+        if (isSettled) {
+          const ctx = buildSettlementReceiptContextFromLedger(
+            state,
+            entry,
+            realized[realized.length - 1],
+          );
+          const res = await generateSettlementReceiptPdf(state, ctx);
+          const url = URL.createObjectURL(res.blob);
+          if (onPreviewFile) onPreviewFile({ mode: 'preview', name: res.filename, url, blob: res.blob });
+          else await triggerDownload(res.filename, res.blob);
+          return;
+        }
+        await handlePreviewLedgerPdf(entry);
+      },
+      onDownloadPdf: async () => {
+        if (isSettled) {
+          const ctx = buildSettlementReceiptContextFromLedger(
+            state,
+            entry,
+            realized[realized.length - 1],
+          );
+          const res = await generateSettlementReceiptPdf(state, ctx);
+          await triggerDownload(res.filename, res.blob);
+          return;
+        }
+        await handleDownloadLedgerPdf(entry);
+      },
+    });
+  };
+
   const handleRequestSettleConfirmation = (e: FormEvent) => {
     e.preventDefault();
     if (!settleEntry) return;
@@ -949,12 +1123,15 @@ export function FinanceView({
     const remainingAfter = Math.max(0, roundCurrency(remaining - entered));
     const isPartial = remainingAfter > 0;
     const seq = sGenerateReceipt ? resolveNextOfficeReceiptNumber(state, sDate) : null;
+    const nowIso = new Date().toISOString();
 
     const settlement: PartialSettlement = {
       id: uid(),
       data: sDate,
       valor: entered,
       forma: sMethod,
+      baixadoPor: effectiveActorName,
+      baixadoEmIso: nowIso,
       ...(seq ? { rnum: seq.numero } : {}),
       ...(sNotes.trim() ? { robs: sNotes.trim() } : {}),
     };
@@ -978,6 +1155,8 @@ export function FinanceView({
                   ? {
                       ...b,
                       pagoEm: sDate,
+                      baixadoPor: effectiveActorName,
+                      baixadoEmIso: nowIso,
                       atualizadoEm: today,
                       ...(seq ? { reciboNumero: seq.numero } : {}),
                     }
@@ -992,8 +1171,8 @@ export function FinanceView({
         };
       },
       isReceivable
-        ? `Recebeu ${isPartial ? 'parcialmente ' : ''}"${settleEntry.desc}" (${brl(entered)} · ${sMethod}${seq ? ` · Recibo ${seq.numero}` : ''})`
-        : `Pagou ${isPartial ? 'parcialmente ' : ''}conta "${settleEntry.desc}" (${brl(entered)} · ${sMethod}${seq ? ` · Recibo ${seq.numero}` : ''})`,
+        ? `Recebeu ${isPartial ? 'parcialmente ' : ''}"${settleEntry.desc}" (${brl(entered)} · ${sMethod}${seq ? ` · Recibo ${seq.numero}` : ''}) por ${effectiveActorName}`
+        : `Pagou ${isPartial ? 'parcialmente ' : ''}conta "${settleEntry.desc}" (${brl(entered)} · ${sMethod}${seq ? ` · Recibo ${seq.numero}` : ''}) por ${effectiveActorName}`,
     );
 
     const shouldOpenReceipt = sGenerateReceipt;
@@ -1018,8 +1197,8 @@ export function FinanceView({
     if (!isReceivable) {
       onNotify(
         isPartial
-          ? `Pagamento parcial de ${brl(entered)} confirmado. Saldo restante: ${brl(remainingAfter)}.`
-          : 'Pagamento baixado com sucesso.',
+          ? `Pagamento parcial de ${brl(entered)} confirmado por ${effectiveActorName}. Saldo restante: ${brl(remainingAfter)}.`
+          : `Pagamento baixado com sucesso por ${effectiveActorName}.`,
         true,
       );
       return;
@@ -1027,8 +1206,8 @@ export function FinanceView({
 
     onNotify(
       isPartial
-        ? `Recebimento parcial (${brl(entered)}) confirmado e integrado ao financeiro da APEX. Saldo restante: ${brl(remainingAfter)}.`
-        : 'Recebimento confirmado e reconhecido como receita da APEX (Fluxo de Caixa e relatórios atualizados).',
+        ? `Recebimento parcial (${brl(entered)}) confirmado por ${effectiveActorName} e integrado ao financeiro da APEX. Saldo restante: ${brl(remainingAfter)}.`
+        : `Recebimento confirmado por ${effectiveActorName} e reconhecido como receita da APEX (Fluxo de Caixa e relatórios atualizados).`,
       true,
     );
   };
@@ -1806,60 +1985,93 @@ export function FinanceView({
                             {realized.length} baixas · {brl(paid)}
                           </div>
                         )}
+                        {realized.length > 0 && (realized[realized.length - 1]?.baixadoPor || l.baixadoPor) && (
+                          <div
+                            data-testid="ledger-row-settled-by"
+                            className="mt-0.5 text-[11px] text-[#4B5A73] dark:text-[#9DB2CE]"
+                          >
+                            Baixado por:{' '}
+                            <strong className="text-[#0B1F40] dark:text-[#F1F5FB]">
+                              {realized[realized.length - 1]?.baixadoPor || l.baixadoPor}
+                            </strong>
+                          </div>
+                        )}
                       </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-2">
-                        {remaining > 0 && (
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                          {remaining > 0 && (
+                            <button
+                              type="button"
+                              data-testid="ledger-row-settle-btn"
+                              onClick={() => openSettleDialog(l)}
+                              className="text-xs font-bold text-[#0E7A4F] dark:text-[#4CC38A] hover:underline cursor-pointer"
+                            >
+                              {isRec ? 'Receber' : 'Baixar'}
+                            </button>
+                          )}
+                          {realized.length > 0 && (
+                            <button
+                              type="button"
+                              data-testid="ledger-row-receipt-btn"
+                              onClick={() => openReceiptModalForLedger(l, singleRealized ?? undefined)}
+                              className="inline-flex items-center gap-0.5 text-xs font-bold text-[#0B5B53] dark:text-[#5EEAD4] hover:underline cursor-pointer"
+                            >
+                              <ReceiptText className="h-3 w-3" aria-hidden="true" />
+                              Visualizar Recibo
+                            </button>
+                          )}
+                          {realized.length > 0 && (realized.length > 1 || remaining > 0) && (
+                            <button
+                              type="button"
+                              onClick={() => setHistoryEntryId(l.id)}
+                              className="text-xs font-bold text-[#0B1F40] dark:text-[#7FA6EB] hover:underline cursor-pointer"
+                            >
+                              Baixas ({realized.length})
+                            </button>
+                          )}
+                          {realized.length === 1 && remaining <= 0 && singleRealized && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemovePartial(l, singleRealized.id)}
+                              className="text-xs font-bold text-[#8C6A12] dark:text-[#D4A437] hover:underline cursor-pointer"
+                            >
+                              Desfazer
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => openSettleDialog(l)}
-                            className="text-xs font-bold text-[#8C6A12] dark:text-[#D4A437] hover:underline cursor-pointer"
+                            data-testid="ledger-row-edit-btn"
+                            onClick={() => openEntryDialog(l.tipo, l)}
+                            className="text-xs font-bold text-[#14366B] dark:text-[#8BB7F6] hover:underline cursor-pointer"
                           >
-                            {isRec ? 'Receber' : 'Pagar'}
+                            Editar
                           </button>
-                        )}
-                        {realized.length > 0 && (
                           <button
                             type="button"
-                            data-testid="ledger-row-receipt-btn"
-                            onClick={() => openReceiptModalForLedger(l, singleRealized ?? undefined)}
-                            className="inline-flex items-center gap-0.5 text-xs font-bold text-[#0E7A4F] dark:text-[#4CC38A] hover:underline cursor-pointer"
+                            data-testid="ledger-row-pdf-btn"
+                            onClick={() => void handlePreviewLedgerPdf(l)}
+                            className="inline-flex items-center gap-0.5 text-xs font-bold text-[#8C6A12] dark:text-[#D4A437] hover:underline cursor-pointer"
                           >
-                            <ReceiptText className="h-3 w-3" aria-hidden="true" />
-                            Recibo
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            Visualizar PDF
                           </button>
-                        )}
-                        {realized.length > 0 && (realized.length > 1 || remaining > 0) && (
                           <button
                             type="button"
-                            onClick={() => setHistoryEntryId(l.id)}
-                            className="text-xs font-bold text-[#0B1F40] dark:text-[#7FA6EB] hover:underline cursor-pointer"
+                            data-testid="ledger-row-send-btn"
+                            onClick={() => handleOpenSendLedgerModal(l)}
+                            className="inline-flex items-center gap-0.5 text-xs font-bold text-[#0F766E] dark:text-[#5EEAD4] hover:underline cursor-pointer"
                           >
-                            Baixas ({realized.length})
+                            <Send className="h-3 w-3" aria-hidden="true" />
+                            Enviar
                           </button>
-                        )}
-                        {realized.length === 1 && remaining <= 0 && singleRealized && (
                           <button
                             type="button"
-                            onClick={() => handleRemovePartial(l, singleRealized.id)}
-                            className="text-xs font-bold text-[#8C6A12] dark:text-[#D4A437] hover:underline cursor-pointer"
+                            onClick={() => handleDeleteEntry(l)}
+                            className="text-xs font-bold text-[#B03A2E] dark:text-[#F07B6E] hover:underline cursor-pointer"
                           >
-                            Desfazer
+                            Excluir
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => openEntryDialog(l.tipo, l)}
-                          className="text-xs font-bold text-[#8C6A12] dark:text-[#D4A437] hover:underline cursor-pointer"
-                        >
-                          Editar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteEntry(l)}
-                          className="text-xs font-bold text-[#B03A2E] dark:text-[#F07B6E] hover:underline cursor-pointer"
-                        >
-                          Excluir
-                        </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -2173,7 +2385,16 @@ export function FinanceView({
             />
           )}
 
-          {subView !== 'planos' && renderLedger(subView === 'receber' ? 'r' : 'p')}
+          {subView === 'conciliacao' && (
+            <MasterFinancialReconciliationPanel
+              state={state}
+              onOpenClientArea={onOpenClientArea}
+            />
+          )}
+
+          {subView !== 'planos' &&
+            subView !== 'conciliacao' &&
+            renderLedger(subView === 'receber' ? 'r' : 'p')}
         </>
       )}
 
@@ -2920,6 +3141,7 @@ export function FinanceView({
                       <tr className="bg-[#F1F3F9] dark:bg-[#17263F] text-left text-xs font-bold uppercase tracking-wider text-[#4B5A73] dark:text-[#B3BFD3]">
                         <th className="px-3 py-2">Data</th>
                         <th className="px-3 py-2">Forma</th>
+                        <th className="px-3 py-2">Baixado por</th>
                         <th className="px-3 py-2 text-right">Valor</th>
                         <th className="px-3 py-2 text-right">Ações</th>
                       </tr>
@@ -2929,6 +3151,9 @@ export function FinanceView({
                         <tr key={b.id}>
                           <td className="px-3 py-2 font-mono-num whitespace-nowrap">{formatDate(b.data)}</td>
                           <td className="px-3 py-2">{b.forma || '—'}</td>
+                          <td className="px-3 py-2 text-xs font-semibold text-[#0B1F40] dark:text-[#F1F5FB]">
+                            {b.baixadoPor || historyEntry.baixadoPor || '—'}
+                          </td>
                           <td className="px-3 py-2 text-right font-mono-num font-bold">{brl(b.valor)}</td>
                           <td className="px-3 py-2 text-right whitespace-nowrap space-x-3">
                             <button
@@ -2937,7 +3162,7 @@ export function FinanceView({
                               className="inline-flex items-center gap-0.5 text-xs font-bold text-[#0E7A4F] dark:text-[#4CC38A] hover:underline cursor-pointer"
                             >
                               <ReceiptText className="h-3 w-3" aria-hidden="true" />
-                              Recibo
+                              Visualizar Recibo
                             </button>
                             <button
                               type="button"
@@ -3315,6 +3540,13 @@ export function FinanceView({
         onCancel={() => setDeleteTarget(null)}
       />
 
+      <FinancialSendModal
+        open={Boolean(sendModalPayload)}
+        payload={sendModalPayload}
+        onClose={() => setSendModalPayload(null)}
+        onNotify={onNotify}
+      />
+
       <UnifiedReportModal
         open={Boolean(unifiedReportKey)}
         state={state}
@@ -3328,7 +3560,7 @@ export function FinanceView({
         }
         targetClientId={activeClientId || undefined}
         allowCompanySwitch
-        actorName={state.config.prest.contador || state.config.prest.nome}
+        actorName={effectiveActorName}
         onClose={() => setUnifiedReportKey(null)}
         onUpdateState={onUpdateState}
         onPreviewFile={onPreviewFile}

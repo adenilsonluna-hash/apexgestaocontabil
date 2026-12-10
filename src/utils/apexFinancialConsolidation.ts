@@ -595,9 +595,15 @@ export function buildApexConsolidatedFinancials(
           if (b.tipo === 'entrada') entradasProprias = roundCurrency(entradasProprias + v);
           else saidasProprias = roundCurrency(saidasProprias + v);
         }
-        const ownBills = allPortalBills.filter((b) => b.cli === client.id && !b.pagoEm);
+        const ownBills = allPortalBills.filter(
+          (b) => b.cli === client.id && !b.canceladoEm && !b.pagoEm,
+        );
         for (const b of ownBills) {
-          const v = roundCurrency(b.valor);
+          const paidAmt = b.baixas?.length
+            ? b.baixas.reduce((acc, s) => acc + Number(s.valor || 0), 0)
+            : Number(b.valorPago || 0);
+          const v = roundCurrency(Math.max(0, Number(b.valor || 0) - paidAmt));
+          if (v <= 0) continue;
           if (b.tipo === 'receber') {
             contasReceberPropriasAberto = roundCurrency(contasReceberPropriasAberto + v);
           } else {

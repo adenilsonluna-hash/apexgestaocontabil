@@ -22,6 +22,7 @@ import {
   blockExternalUserRequest,
   countPendingExternalUserRequests,
 } from '../utils/externalUserOnboarding';
+import { unlockUserByAuditorMaster } from '../utils/authSecurity';
 import { uid } from '../utils/format';
 import {
   applyRevocationDecision,
@@ -255,6 +256,31 @@ export const UsersView: React.FC<UsersViewProps> = ({
       { empresaId: binding.empresaId, empresaNome: binding.empresaNome },
     );
     onNotify(`Usuário ${member.nome} ${nextActive ? 'reativado' : 'desativado'}.`, true);
+  };
+
+  const handleUnlockUser = (member: TeamMember) => {
+    const res = unlockUserByAuditorMaster({
+      actorRole: currentRole,
+      isOriginalMaster: canSwitchSessionRole && !simulatedRole,
+      authUsers,
+      team: state.team,
+      targetUserId: member.id,
+    });
+    if (!res.ok) {
+      onNotify(res.error || 'Somente o Auditor Master pode desbloquear usuários.');
+      return;
+    }
+    const binding = resolveUserCompanyBinding(member, state.c, officeName);
+    onSyncAuthUsers(() => res.nextAuthUsers);
+    onUpdateState(
+      (prev) => ({
+        ...prev,
+        team: res.nextTeam,
+      }),
+      `Desbloqueou acesso do usuário ${member.nome} (@${member.user}) após bloqueio por tentativas incorretas`,
+      { empresaId: binding.empresaId, empresaNome: binding.empresaNome },
+    );
+    onNotify(`Acesso de ${member.nome} (@${member.user}) desbloqueado pelo Auditor Master.`, true);
   };
 
   const handleDeleteUser = async (member: TeamMember) => {
@@ -720,11 +746,14 @@ export const UsersView: React.FC<UsersViewProps> = ({
       {subTab === 'equipe' && canManage && (
         <UnifiedPermissionsTable
           team={state.team}
+          authUsers={authUsers}
           clients={state.c}
           officeName={officeName}
           canManage={canManage}
+          isRealMaster={isRealMaster}
           onEditUser={openEditModal}
           onToggleUserActive={handleToggleUserActive}
+          onUnlockUser={handleUnlockUser}
           onDeleteUser={handleDeleteUser}
         />
       )}

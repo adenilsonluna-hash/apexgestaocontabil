@@ -20,9 +20,28 @@ import { dueDate, todayIso, uid } from './format';
 
 export const SYNCED_RECEIVABLE_BK_PREFIX = 'bk-rec-';
 export const SYNCED_PAYABLE_BK_PREFIX = 'bk-pay-';
+export const SYNCED_CLIENT_APEX_PAYABLE_BK_PREFIX = 'bk-cli-ap-';
 export const INTERCOMPANY_PAYABLE_PREFIX = 'ic-pay-';
 export const SYNCED_PORTAL_BILL_LEDGER_PREFIX = 'pb-led-';
 export const SYNCED_LEDGER_PORTAL_BILL_PREFIX = 'led-pb-';
+export const SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX = 'cli-ap-apex-';
+
+export function isLedgerMirroredPortalBillId(billId: string): boolean {
+  return (
+    billId.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX) ||
+    billId.startsWith(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX)
+  );
+}
+
+export function extractSourceLedgerIdFromPortalBill(billId: string): string | null {
+  if (billId.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX)) {
+    return billId.slice(SYNCED_LEDGER_PORTAL_BILL_PREFIX.length);
+  }
+  if (billId.startsWith(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX)) {
+    return billId.slice(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX.length);
+  }
+  return null;
+}
 
 export interface ActiveContractReceivablesSyncResult {
   addedEntries: LedgerEntry[];
@@ -137,7 +156,8 @@ function cloneSettlements(baixas?: PartialSettlement[]): PartialSettlement[] | u
 function isAutoSyncedBookkeepingId(id: string): boolean {
   return (
     id.startsWith(SYNCED_RECEIVABLE_BK_PREFIX) ||
-    id.startsWith(SYNCED_PAYABLE_BK_PREFIX)
+    id.startsWith(SYNCED_PAYABLE_BK_PREFIX) ||
+    id.startsWith(SYNCED_CLIENT_APEX_PAYABLE_BK_PREFIX)
   );
 }
 
@@ -634,8 +654,50 @@ export function syncFinancialIntegration(
             valor: val,
             origem: 'escritorio',
             observacoes: settlement.robs || entry.observacoes,
+            baixadoPor: settlement.baixadoPor || entry.baixadoPor,
+            baixadoEmIso: settlement.baixadoEmIso || entry.baixadoEmIso,
             ...(entry.modelo ? { modelo: true } : {}),
           });
+
+          // Also reflect confirmed payment in the external client company's Realized Cash Flow
+          // (ONLY if the client does not already have a manual cash entry for this bill/settlement!)
+          if (payerClient && !isSelfOfficeClient(payerClient)) {
+            const clientBillId = `${SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX}${entry.id}`;
+            const hasManualClientCash = manualBk.some(
+              (mb) =>
+                mb.cli === payerClient.id &&
+                mb.billId === clientBillId &&
+                mb.data === settlement.data &&
+                Math.abs(roundCurrency(mb.valor) - val) < 0.01,
+            );
+            if (!hasManualClientCash) {
+              const cliBkId = `${SYNCED_CLIENT_APEX_PAYABLE_BK_PREFIX}${entry.id}-${settlement.id}`;
+              desiredBkMap.set(cliBkId, {
+                id: cliBkId,
+                cli: payerClient.id,
+                data: settlement.data,
+                competencia: entry.competencia || settlement.data.slice(0, 7),
+                tipo: 'saida',
+                status: 'efetivado',
+                categoria: entry.categoria || 'Honorários Contábeis',
+                centroCusto: 'Serviços Contábeis (APEX)',
+                descricao: `${entry.desc} (${officeName})`,
+                contraparte: officeName,
+                contraparteDoc: officeDoc || undefined,
+                documentoRef: settlement.rnum || entry.documentoRef || entry.rnum,
+                forma: settlement.forma || entry.forma || 'Pix',
+                recorrencia: entry.mid ? 'mensal' : 'unico',
+                valor: val,
+                origem: 'escritorio',
+                billId: clientBillId,
+                intercompanyOpId: `APEX-${entry.id}`,
+                observacoes: settlement.robs || entry.observacoes,
+                baixadoPor: settlement.baixadoPor || entry.baixadoPor,
+                baixadoEmIso: settlement.baixadoEmIso || entry.baixadoEmIso,
+                ...(entry.modelo ? { modelo: true } : {}),
+              });
+            }
+          }
         }
       } else if (entry.tipo === 'p' && (entry.cli === selfOfficeClient.id || !entry.cli)) {
         const supplierName = entry.forn || 'Despesa do Escritório';
@@ -706,14 +768,23 @@ export function syncFinancialIntegration(
     ? [...manualBk, ...Array.from(desiredBkMap.values())]
     : existingBookkeeping;
 
-  // Step 6: Mirror central `state.l` (office receivables & APEX payables) into APEX's Portal (`led-pb-*`)
-  // External clients' `clientFinancialBills` remain 100% untouched.
+  // Step 6: Mirror central `state.l` into:
+  //   (a) APEX's own Portal (`led-pb-*` for `selfOfficeId`: Contas a Receber & Contas a Pagar)
+  //   (b) Each external client company's Contas a Pagar (`cli-ap-apex-*` for `entry.cli`):
+  //       every contract mensalidade & receivable billed by APEX to that company automatically
+  //       appears in that company's Área do Cliente -> Contas a Pagar with bidirectional sync!
   const preservedBills = existingPortalBills.filter(
-    (b) => !(b.cli === selfOfficeId && b.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX)),
+    (b) =>
+      !(b.cli === selfOfficeId && b.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX)) &&
+      !b.id.startsWith(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX),
   );
   const prevSyncedPortalBillsMap = new Map<string, ClientFinancialBill>(
     existingPortalBills
-      .filter((b) => b.cli === selfOfficeId && b.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX))
+      .filter(
+        (b) =>
+          (b.cli === selfOfficeId && b.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX)) ||
+          b.id.startsWith(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX),
+      )
       .map((b) => [b.id, b]),
   );
   const desiredPortalBillsMap = new Map<string, ClientFinancialBill>();
@@ -732,15 +803,39 @@ export function syncFinancialIntegration(
 
       const billId = `${SYNCED_LEDGER_PORTAL_BILL_PREFIX}${entry.id}`;
       const payerClient = entry.cli ? clientsById.get(entry.cli) : undefined;
+      const isRegisteredExternalPayer = Boolean(
+        isOfficeExternalReceivable && payerClient && !isSelfOfficeClient(payerClient),
+      );
+      const clientPayableId = isRegisteredExternalPayer
+        ? `${SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX}${entry.id}`
+        : undefined;
+      const sharedOpId = isRegisteredExternalPayer ? `APEX-${entry.id}` : undefined;
+
       const counterpart = isOfficeExternalReceivable
         ? entry.avulsoPagador?.nome || payerClient?.nome || 'Cliente do Escritório'
         : entry.forn || 'Despesa do Escritório';
       const realized = getEntryRealizedEntries(entry);
+      const paidTotal = getEntryPaidAmount(entry);
       const remaining = getEntryRemainingAmount(entry);
+      const latestSettlement = realized[realized.length - 1];
       const latestPaidDate =
         remaining <= 0
           ? entry.pago || [...realized].map((r) => r.data).sort().pop() || null
           : null;
+      const settledBy = latestSettlement?.baixadoPor || entry.baixadoPor;
+      const settledAtIso = latestSettlement?.baixadoEmIso || entry.baixadoEmIso;
+      const receiptNumber = latestSettlement?.rnum || entry.rnum;
+
+      const mappedBaixas = realized.map((r) => ({
+        id: r.id,
+        data: r.data,
+        valor: roundCurrency(r.valor),
+        forma: r.forma || entry.forma || 'Pix',
+        obs: r.robs,
+        baixadoPor: r.baixadoPor || entry.baixadoPor,
+        baixadoEmIso: r.baixadoEmIso || entry.baixadoEmIso,
+        reciboNumero: r.rnum,
+      }));
 
       desiredPortalBillsMap.set(billId, {
         id: billId,
@@ -748,12 +843,27 @@ export function syncFinancialIntegration(
         tipo: isOfficeExternalReceivable ? 'receber' : 'pagar',
         descricao: entry.desc,
         contraparte: counterpart,
+        contraparteDoc: isOfficeExternalReceivable
+          ? payerClient?.doc || entry.avulsoPagador?.doc || undefined
+          : entry.fornDoc || undefined,
+        ...(isRegisteredExternalPayer && payerClient
+          ? {
+              contraparteEmpresaId: payerClient.id,
+              intercompanyOpId: sharedOpId,
+              linkedBillId: clientPayableId,
+            }
+          : {}),
         categoria:
           entry.categoria ||
           (isOfficeExternalReceivable ? 'Honorários Contábeis' : 'Despesas Administrativas'),
         valor: roundCurrency(entry.valor),
+        valorPago: paidTotal,
+        baixas: mappedBaixas,
         vencimento: entry.venc,
         pagoEm: latestPaidDate,
+        ...(settledBy ? { baixadoPor: settledBy } : {}),
+        ...(settledAtIso ? { baixadoEmIso: settledAtIso } : {}),
+        ...(receiptNumber ? { reciboNumero: receiptNumber } : {}),
         formaPagamento: entry.forma || 'Pix',
         documentoRef: entry.documentoRef || entry.rnum,
         observacoes: entry.operacaoInterna
@@ -763,6 +873,38 @@ export function syncFinancialIntegration(
         criadoPor: officeName,
         atualizadoEm: latestPaidDate || entry.venc,
       });
+
+      // Mirror APEX's receivable into the client company's own Contas a Pagar!
+      if (isRegisteredExternalPayer && payerClient && clientPayableId && sharedOpId) {
+        desiredPortalBillsMap.set(clientPayableId, {
+          id: clientPayableId,
+          cli: payerClient.id,
+          tipo: 'pagar',
+          descricao: entry.desc,
+          contraparte: officeName,
+          contraparteDoc: officeDoc || undefined,
+          contraparteEmpresaId: selfOfficeClient.id,
+          intercompanyOpId: sharedOpId,
+          linkedBillId: billId,
+          categoria: entry.categoria || 'Honorários Contábeis',
+          valor: roundCurrency(entry.valor),
+          valorPago: paidTotal,
+          baixas: mappedBaixas,
+          vencimento: entry.venc,
+          pagoEm: latestPaidDate,
+          ...(settledBy ? { baixadoPor: settledBy } : {}),
+          ...(settledAtIso ? { baixadoEmIso: settledAtIso } : {}),
+          ...(receiptNumber ? { reciboNumero: receiptNumber } : {}),
+          formaPagamento: entry.forma || 'Pix',
+          documentoRef: entry.documentoRef || entry.rnum,
+          observacoes:
+            entry.observacoes ||
+            `Honorários / cobrança contratual emitida por ${officeName} (sincronizado automaticamente)`,
+          origem: 'escritorio',
+          criadoPor: officeName,
+          atualizadoEm: latestPaidDate || entry.venc,
+        });
+      }
     }
   }
 
@@ -774,12 +916,18 @@ export function syncFinancialIntegration(
       const prev = prevSyncedPortalBillsMap.get(id);
       if (
         !prev ||
+        prev.cli !== desired.cli ||
         prev.descricao !== desired.descricao ||
         prev.tipo !== desired.tipo ||
         Math.abs(roundCurrency(prev.valor) - roundCurrency(desired.valor)) >= 0.01 ||
+        Math.abs(roundCurrency(prev.valorPago || 0) - roundCurrency(desired.valorPago || 0)) >= 0.01 ||
+        (prev.baixas?.length || 0) !== (desired.baixas?.length || 0) ||
         prev.vencimento !== desired.vencimento ||
         (prev.pagoEm || null) !== (desired.pagoEm || null) ||
+        (prev.baixadoPor || '') !== (desired.baixadoPor || '') ||
+        (prev.reciboNumero || '') !== (desired.reciboNumero || '') ||
         (prev.contraparte || '') !== (desired.contraparte || '') ||
+        (prev.intercompanyOpId || '') !== (desired.intercompanyOpId || '') ||
         prev.categoria !== desired.categoria
       ) {
         portalBillsChanged = true;
@@ -847,30 +995,46 @@ export function propagateIntercompanyCounterpart(
 }
 
 /**
- * Propagates a settlement/reopen action triggered inside APEX's Portal do Cliente
- * on a mirrored `led-pb-*` bill directly onto its authoritative `state.l` LedgerEntry
- * (and any linked intercompany counterpart).
+ * Propagates a settlement (partial or full) or reversal action triggered inside
+ * APEX's Portal (`led-pb-*`) OR a client company's Área do Cliente (`cli-ap-apex-*`)
+ * directly onto its authoritative `state.l` LedgerEntry (and any linked intercompany counterpart).
  */
 export function propagatePortalBillSettlementToLedger(
   entries: LedgerEntry[],
   bill: ClientFinancialBill,
   settledDate: string | null,
+  opts?: {
+    amount?: number;
+    forma?: string;
+    notes?: string;
+    receiptNumber?: string;
+    baixadoPor?: string;
+    baixadoEmIso?: string;
+  },
 ): LedgerEntry[] {
-  if (!bill.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX)) {
+  const sourceLedgerId = extractSourceLedgerIdFromPortalBill(bill.id);
+  if (!sourceLedgerId) {
     return entries;
   }
-  const sourceLedgerId = bill.id.slice(SYNCED_LEDGER_PORTAL_BILL_PREFIX.length);
   let editedTarget: LedgerEntry | null = null;
   const mapped = entries.map((item) => {
     if (item.id !== sourceLedgerId) return item;
     if (settledDate) {
       const remaining = getEntryRemainingAmount(item);
       if (remaining > 0) {
+        const settleAmt =
+          opts?.amount !== undefined && opts.amount > 0
+            ? Math.min(remaining, roundCurrency(opts.amount))
+            : remaining;
         editedTarget = applyEntrySettlement(item, {
           id: uid(),
           data: settledDate,
-          valor: remaining,
-          forma: bill.formaPagamento || item.forma || 'Pix',
+          valor: settleAmt,
+          forma: opts?.forma || bill.formaPagamento || item.forma || 'Pix',
+          ...(opts?.notes?.trim() ? { robs: opts.notes.trim() } : {}),
+          ...(opts?.receiptNumber ? { rnum: opts.receiptNumber } : {}),
+          ...(opts?.baixadoPor ? { baixadoPor: opts.baixadoPor } : {}),
+          baixadoEmIso: opts?.baixadoEmIso || new Date().toISOString(),
         });
         return editedTarget;
       }
@@ -880,10 +1044,40 @@ export function propagatePortalBillSettlementToLedger(
       ...item,
       pago: null,
       baixas: undefined,
+      baixadoPor: undefined,
+      baixadoEmIso: undefined,
     };
     return editedTarget;
   });
 
+  return editedTarget ? propagateIntercompanyCounterpart(mapped, editedTarget) : mapped;
+}
+
+/**
+ * Propagates an edit triggered on a mirrored Portal bill (`led-pb-*` or `cli-ap-apex-*`)
+ * back onto its authoritative `state.l` LedgerEntry.
+ */
+export function propagatePortalBillEditToLedger(
+  entries: LedgerEntry[],
+  updatedBill: ClientFinancialBill,
+): LedgerEntry[] {
+  const sourceLedgerId = extractSourceLedgerIdFromPortalBill(updatedBill.id);
+  if (!sourceLedgerId) return entries;
+  let editedTarget: LedgerEntry | null = null;
+  const mapped = entries.map((item) => {
+    if (item.id !== sourceLedgerId) return item;
+    editedTarget = {
+      ...item,
+      desc: updatedBill.descricao,
+      valor: roundCurrency(updatedBill.valor),
+      venc: updatedBill.vencimento,
+      categoria: updatedBill.categoria || item.categoria,
+      forma: updatedBill.formaPagamento || item.forma,
+      documentoRef: updatedBill.documentoRef,
+      observacoes: updatedBill.observacoes,
+    };
+    return editedTarget;
+  });
   return editedTarget ? propagateIntercompanyCounterpart(mapped, editedTarget) : mapped;
 }
 

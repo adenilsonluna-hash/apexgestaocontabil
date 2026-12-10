@@ -1,6 +1,7 @@
 import {
   Accountant,
   LocalUser,
+  PasswordRecoveryChannel,
   ProviderConfig,
   StaffPermissions,
   SystemModuleKey,
@@ -275,6 +276,8 @@ export interface UnifiedUserDraft {
   isAccountant: boolean;
   crc: string;
   accountantDefault: boolean;
+  twoFactorEnabled?: boolean;
+  twoFactorChannel?: PasswordRecoveryChannel;
   permissions: StaffPermissions;
 }
 
@@ -380,6 +383,11 @@ export const validateAndBuildUnifiedUser = (
     isAccountant: actsAsAccountant,
     crc,
     accountantDefault: actsAsAccountant ? Boolean(draft.accountantDefault) : false,
+    twoFactorEnabled: Boolean(draft.twoFactorEnabled),
+    twoFactorChannel: draft.twoFactorChannel || existing?.twoFactorChannel || 'email',
+    failedLoginAttempts: existing?.failedLoginAttempts,
+    lockedByFailedAttempts: existing?.lockedByFailedAttempts,
+    lockedAt: existing?.lockedAt,
     permissions: resolvedPerms,
     ultimoAcesso: existing?.ultimoAcesso || Date.now(),
     criadoEm: existing?.criadoEm || todayIso(),
@@ -608,6 +616,17 @@ export const mergeMemberIntoAuthUsers = (
             empresaId: member.empresaId || u.empresaId,
             ...(member.allowedModules ? { allowedModules: member.allowedModules } : {}),
             ativo: member.ativo !== false,
+            twoFactorEnabled: member.twoFactorEnabled ?? u.twoFactorEnabled,
+            twoFactorChannel: member.twoFactorChannel ?? u.twoFactorChannel,
+            failedLoginAttempts:
+              member.failedLoginAttempts !== undefined
+                ? member.failedLoginAttempts
+                : u.failedLoginAttempts,
+            lockedByFailedAttempts:
+              member.lockedByFailedAttempts !== undefined
+                ? member.lockedByFailedAttempts
+                : u.lockedByFailedAttempts,
+            lockedAt: member.lockedAt !== undefined ? member.lockedAt : u.lockedAt,
             permissions: member.permissions,
             ...(passwordCredentials
               ? {
@@ -640,6 +659,11 @@ export const mergeMemberIntoAuthUsers = (
       empresaId: member.empresaId,
       ...(member.allowedModules ? { allowedModules: member.allowedModules } : {}),
       ativo: member.ativo !== false,
+      twoFactorEnabled: Boolean(member.twoFactorEnabled),
+      twoFactorChannel: member.twoFactorChannel || 'email',
+      failedLoginAttempts: member.failedLoginAttempts || 0,
+      lockedByFailedAttempts: Boolean(member.lockedByFailedAttempts),
+      lockedAt: member.lockedAt,
       mustChangePassword: passwordCredentials.mustChangePassword ?? false,
       permissions: member.permissions,
       salt: passwordCredentials.salt,
