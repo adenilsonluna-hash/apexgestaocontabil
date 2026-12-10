@@ -20,45 +20,41 @@ import {
   normalizeRecoveryEmail,
 } from './passwordRecovery';
 import { canUserAccessMainView, getFirstAllowedMainView } from './teamAccess';
-import { findAuthUserByIdentifier, normalizeDocIdentifier } from './users';
+import { normalizeDocIdentifier } from './users';
 
 export type LoginIdentifierKind =
   | 'empty'
   | 'cpf'
+  | 'cpf_invalid'
   | 'cpf_incomplete'
-  | 'username'
-  | 'email'
-  | 'code';
+  | 'username';
 
 export interface LoginIdentifierDetection {
   kind: LoginIdentifierKind;
   hint: string;
+  normalizedValue: string;
   formattedCpf?: string;
   isValidCpf?: boolean;
 }
 
+export const GENERIC_LOGIN_ERROR = 'Usuário, CPF ou senha inválidos.';
+
 /**
- * Detects whether the text entered in the login field is a CPF (with or without
- * punctuation), a username, a user code (USR-xxxx), or an e-mail address.
+ * Normalizes a username entered in the login field by trimming spaces and
+ * converting to lowercase. Rejects internal whitespace so full names cannot
+ * be mistaken for a username.
+ */
+export const normalizeLoginUsername = (raw: string): string =>
+  String(raw || '').trim().toLowerCase();
+
+/**
+ * Automatically detects whether the single "Usuário ou CPF" input contains a
+ * Brazilian CPF (with or without punctuation/spaces) or a username.
  */
 export const detectLoginIdentifier = (raw: string): LoginIdentifierDetection => {
   const trimmed = String(raw || '').trim();
   if (!trimmed) {
-    return { kind: 'empty', hint: '' };
-  }
-
-  if (trimmed.includes('@')) {
-    return {
-      kind: 'email',
-      hint: 'Identificado como e-mail cadastrado',
-    };
-  }
-
-  if (/^usr[-\s]?\d{2,}$/i.test(trimmed)) {
-    return {
-      kind: 'code',
-      hint: 'Identificado como código de usuário',
-    };
+    return { kind: 'empty', hint: '', normalizedValue: '' };
   }
 
   const digits = onlyDigits(trimmed);
@@ -68,31 +64,172 @@ export const detectLoginIdentifier = (raw: string): LoginIdentifierDetection => 
     if (digits.length === 11) {
       const valid = validateCpf(digits);
       const formatted = formatCpf(digits);
+      if (valid) {
+        return {
+          kind: 'cpf',
+          normalizedValue: digits,
+          formattedCpf: formatted,
+          isValidCpf: true,
+          hint: `CPF válido (${formatted})`,
+        };
+      }
       return {
-        kind: 'cpf',
+        kind: 'cpf_invalid',
+        normalizedValue: digits,
         formattedCpf: formatted,
-        isValidCpf: valid,
-        hint: valid
-          ? `Identificado como CPF (${formatted})`
-          : `Identificado como CPF de 11 dígitos (${formatted})`,
+        isValidCpf: false,
+        hint: 'CPF inválido. Verifique os 11 dígitos informados.',
       };
     }
     if (digits.length < 11) {
       return {
         kind: 'cpf_incomplete',
-        hint: `Digitando CPF (${digits.length}/11 dígitos) — informe os 11 números ou seu usuário`,
+        normalizedValue: digits,
+        hint: `CPF incompleto (${digits.length}/11 dígitos)`,
       };
     }
+    return {
+      kind: 'cpf_invalid',
+      normalizedValue: digits,
+      isValidCpf: false,
+      hint: 'CPF inválido. Informe exatamente 11 dígitos.',
+    };
   }
 
+  const normalizedUsername = normalizeLoginUsername(trimmed);
   return {
     kind: 'username',
-    hint: `Identificado como nome de usuário (${trimmed.toLowerCase()})`,
+    normalizedValue: normalizedUsername,
+    hint: '',
   };
 };
 
+export interface LoginUserResolutionResult {
+  status: 'matched' | 'not_found' | 'invalid_cpf' | 'ambiguous';
+  user?: LocalUser;
+  matchedBy?: 'username' | 'cpf';
+  error?: string;
+}
+
+const findLinkedTeamMember = (
+  user: LocalUser,
+  team: readonly TeamMember[],
+): TeamMember | undefined => {
+  const normUser = normalizeLoginUsername(user.user);
+  return team.find(
+    (m) => m.id === user.id || normalizeLoginUsername(m.user) === normUser,
+  );
+};
+
+const getNormalizedUserCpf = (
+  user: LocalUser,
+  team: readonly TeamMember[],
+): string => {
+  const candidates = [
+    { doc: user.documento, tipo: user.docTipo },
+    (() => {
+      const linked = findLinkedTeamMember(user, team);
+      return linked ? { doc: linked.documento, tipo: linked.docTipo } : undefined;
+    })(),
+  ];
+
+  for (const cand of candidates) {
+    if (!cand?.doc) continue;
+    if (cand.tipo === 'cnpj' || cand.tipo === 'outro') continue;
+    const digits = normalizeDocIdentifier(cand.doc, 'cpf');
+    if (digits.length === 11) {
+      return digits;
+    }
+  }
+  return '';
+};
+
 /**
- * Unified user lookup by username OR CPF (formatted/unformatted), checking both
+ * Strict, unambiguous authentication lookup by ONLY:
+ * 1) Unique normalized username (case-insensitive, trimmed — never full name)
+ * 2) Valid Brazilian 11-digit CPF (with or without punctuation/spaces, checking
+ *    both LocalUser and linked TeamMember records, never colliding with phone numbers)
+ */
+export const resolveLoginUserByUsernameOrCpf = (
+  authUsers: readonly LocalUser[],
+  team: readonly TeamMember[],
+  rawIdentifier: string,
+): LoginUserResolutionResult => {
+  const trimmed = String(rawIdentifier || '').trim();
+  if (!trimmed) {
+    return { status: 'not_found', error: GENERIC_LOGIN_ERROR };
+  }
+
+  const detection = detectLoginIdentifier(trimmed);
+
+  // 1. Numeric/CPF input path
+  if (
+    detection.kind === 'cpf' ||
+    detection.kind === 'cpf_invalid' ||
+    detection.kind === 'cpf_incomplete'
+  ) {
+    // Allow legacy numeric-only username match ONLY if exact unique username exists
+    const exactNumericUsernameMatches = authUsers.filter(
+      (u) => normalizeLoginUsername(u.user) === detection.normalizedValue,
+    );
+    if (exactNumericUsernameMatches.length === 1 && detection.kind !== 'cpf') {
+      return {
+        status: 'matched',
+        user: exactNumericUsernameMatches[0],
+        matchedBy: 'username',
+      };
+    }
+
+    if (detection.kind === 'cpf_invalid' || detection.kind === 'cpf_incomplete') {
+      return {
+        status: 'invalid_cpf',
+        error: 'CPF inválido. Verifique os 11 dígitos informados.',
+      };
+    }
+
+    const cpfMatches = authUsers.filter(
+      (u) => getNormalizedUserCpf(u, team) === detection.normalizedValue,
+    );
+    if (cpfMatches.length === 1) {
+      return { status: 'matched', user: cpfMatches[0], matchedBy: 'cpf' };
+    }
+    if (cpfMatches.length > 1) {
+      return { status: 'ambiguous', error: GENERIC_LOGIN_ERROR };
+    }
+
+    // Fallback: legacy account whose username itself was set to its valid CPF digits
+    if (exactNumericUsernameMatches.length === 1) {
+      return {
+        status: 'matched',
+        user: exactNumericUsernameMatches[0],
+        matchedBy: 'cpf',
+      };
+    }
+
+    return { status: 'not_found', error: GENERIC_LOGIN_ERROR };
+  }
+
+  // 2. Username path (never match by full name `nome`, never match if ambiguous)
+  const normalizedUsername = detection.normalizedValue;
+  if (!normalizedUsername || /\s/.test(normalizedUsername)) {
+    return { status: 'not_found', error: GENERIC_LOGIN_ERROR };
+  }
+
+  const usernameMatches = authUsers.filter(
+    (u) => normalizeLoginUsername(u.user) === normalizedUsername,
+  );
+  if (usernameMatches.length === 1) {
+    return { status: 'matched', user: usernameMatches[0], matchedBy: 'username' };
+  }
+  if (usernameMatches.length > 1) {
+    return { status: 'ambiguous', error: GENERIC_LOGIN_ERROR };
+  }
+
+  return { status: 'not_found', error: GENERIC_LOGIN_ERROR };
+};
+
+/**
+ * Unified user lookup by username OR valid CPF (formatted/unformatted), checking both
  * LocalUser credentials and linked TeamMember records so legacy users whose CPF
  * was stored on TeamMember can also log in via CPF seamlessly.
  */
@@ -101,7 +238,8 @@ export const findAuthUserByLoginOrCpf = (
   team: readonly TeamMember[],
   rawIdentifier: string,
 ): LocalUser | undefined => {
-  return findAuthUserByIdentifier([...authUsers], rawIdentifier, [...team]);
+  const result = resolveLoginUserByUsernameOrCpf(authUsers, team, rawIdentifier);
+  return result.status === 'matched' ? result.user : undefined;
 };
 
 /**

@@ -4,6 +4,8 @@ import { Client, LocalUser, PortalRequest, TeamMember } from '../types/apex';
 import {
   detectLoginIdentifier,
   findAuthUserByLoginOrCpf,
+  GENERIC_LOGIN_ERROR,
+  resolveLoginUserByUsernameOrCpf,
   resolvePostLoginMainView,
   validateFirstMasterSetupInput,
   validateSelfRegistrationInput,
@@ -50,6 +52,32 @@ const sampleAuthUsers: LocalUser[] = [
     ativo: true,
     salt: 'salt3',
     h: 'hash3',
+  },
+  {
+    id: 'u-homonym-1',
+    codigo: 'USR-0004',
+    nome: 'João Silva',
+    docTipo: 'cpf',
+    documento: '714.287.938-60',
+    user: 'joao.silva1',
+    papel: 'basico',
+    empresaId: 'cli-alfa',
+    ativo: true,
+    salt: 'salt4',
+    h: 'hash4',
+  },
+  {
+    id: 'u-homonym-2',
+    codigo: 'USR-0005',
+    nome: 'João Silva',
+    docTipo: 'cpf',
+    documento: '935.411.347-80',
+    user: 'joao.silva2',
+    papel: 'basico',
+    empresaId: 'cli-alfa',
+    ativo: true,
+    salt: 'salt5',
+    h: 'hash5',
   },
 ];
 
@@ -136,35 +164,75 @@ const sampleClients: Client[] = [
   },
 ];
 
-test('detectLoginIdentifier distinguishes username, CPF (formatted/unformatted), email, and code', () => {
+test('detectLoginIdentifier distinguishes username, valid CPF, invalid CPF, and incomplete CPF', () => {
   assert.equal(detectLoginIdentifier('').kind, 'empty');
   assert.equal(detectLoginIdentifier('mario').kind, 'username');
+  assert.equal(detectLoginIdentifier('  MARIO  ').normalizedValue, 'mario');
   assert.equal(detectLoginIdentifier('joao.silva').kind, 'username');
-  assert.equal(detectLoginIdentifier('mario@apex.com.br').kind, 'email');
-  assert.equal(detectLoginIdentifier('USR-0001').kind, 'code');
 
   const unformatted = detectLoginIdentifier('52998224725');
   assert.equal(unformatted.kind, 'cpf');
   assert.equal(unformatted.formattedCpf, '529.982.247-25');
   assert.equal(unformatted.isValidCpf, true);
 
-  const formatted = detectLoginIdentifier('529.982.247-25');
+  const formatted = detectLoginIdentifier(' 529.982.247-25 ');
   assert.equal(formatted.kind, 'cpf');
+  assert.equal(formatted.normalizedValue, '52998224725');
   assert.equal(formatted.isValidCpf, true);
+
+  const invalidCpf = detectLoginIdentifier('111.111.111-11');
+  assert.equal(invalidCpf.kind, 'cpf_invalid');
+  assert.equal(invalidCpf.isValidCpf, false);
+
+  const invalidCheckDigit = detectLoginIdentifier('52998224726');
+  assert.equal(invalidCheckDigit.kind, 'cpf_invalid');
 
   const partial = detectLoginIdentifier('529982');
   assert.equal(partial.kind, 'cpf_incomplete');
 });
 
-test('findAuthUserByLoginOrCpf matches username, unformatted CPF, formatted CPF, and legacy TeamMember CPF without phone collision', () => {
+test('resolveLoginUserByUsernameOrCpf matches unique username or valid CPF, rejects full names, invalid CPFs, and ambiguity', () => {
+  // Username matching (case-insensitive & whitespace-trimmed)
   assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, 'mario')?.id, 'u-master');
-  assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, 'MARIO')?.id, 'u-master');
+  assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, '  MARIO  ')?.id, 'u-master');
+
+  // CPF matching (formatted, unformatted, spaced)
   assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, '52998224725')?.id, 'u-master');
   assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, '529.982.247-25')?.id, 'u-master');
+  assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, ' 529.982.247-25 ')?.id, 'u-master');
 
-  // Legacy user whose CPF is only on TeamMember — must match Ana (NOT Carlos whose phone has identical digits)
-  assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, '11144477735')?.id, 'u-legacy');
-  assert.equal(findAuthUserByLoginOrCpf(sampleAuthUsers, sampleTeam, '111.444.777-35')?.id, 'u-legacy');
+  // Legacy user whose CPF is only on TeamMember — matches Ana (NOT Carlos whose phone has identical digits)
+  const anaByRaw = resolveLoginUserByUsernameOrCpf(sampleAuthUsers, sampleTeam, '11144477735');
+  assert.equal(anaByRaw.status, 'matched');
+  assert.equal(anaByRaw.matchedBy, 'cpf');
+  assert.equal(anaByRaw.user?.id, 'u-legacy');
+
+  const anaByFormatted = resolveLoginUserByUsernameOrCpf(sampleAuthUsers, sampleTeam, '111.444.777-35');
+  assert.equal(anaByFormatted.status, 'matched');
+  assert.equal(anaByFormatted.user?.id, 'u-legacy');
+
+  // Full name MUST NEVER be accepted for login (especially when homonyms share the same full name)
+  const byFullName = resolveLoginUserByUsernameOrCpf(sampleAuthUsers, sampleTeam, 'João Silva');
+  assert.equal(byFullName.status, 'not_found');
+  assert.equal(byFullName.error, GENERIC_LOGIN_ERROR);
+
+  // Invalid Brazilian CPF digits rejected cleanly
+  const badCpf = resolveLoginUserByUsernameOrCpf(sampleAuthUsers, sampleTeam, '111.111.111-11');
+  assert.equal(badCpf.status, 'invalid_cpf');
+
+  // Unknown valid CPF returns generic non-enumerating error
+  const unknownCpf = resolveLoginUserByUsernameOrCpf(sampleAuthUsers, sampleTeam, '39053344705');
+  assert.equal(unknownCpf.status, 'not_found');
+  assert.equal(unknownCpf.error, GENERIC_LOGIN_ERROR);
+
+  // Ambiguous duplicate usernames in legacy data are rejected safely
+  const duplicateUsers: LocalUser[] = [
+    ...sampleAuthUsers,
+    { ...sampleAuthUsers[0], id: 'u-dup-mario', documento: '935.411.347-80' },
+  ];
+  const ambig = resolveLoginUserByUsernameOrCpf(duplicateUsers, sampleTeam, 'mario');
+  assert.equal(ambig.status, 'ambiguous');
+  assert.equal(ambig.error, GENERIC_LOGIN_ERROR);
 });
 
 test('resolveUserRecoveryProfile finds legacy user by CPF and prioritizes email channel first', () => {

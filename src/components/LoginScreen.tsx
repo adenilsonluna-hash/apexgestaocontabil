@@ -6,8 +6,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  KeyRound,
-  Lock,
   Mail,
   Moon,
   Phone,
@@ -18,7 +16,6 @@ import {
   SunMoon,
   Upload,
   UserCheck,
-  UserPlus,
 } from 'lucide-react';
 import {
   BrandSettings,
@@ -43,7 +40,8 @@ import {
 import { todayIso, uid } from '../utils/format';
 import {
   detectLoginIdentifier,
-  findAuthUserByLoginOrCpf,
+  GENERIC_LOGIN_ERROR,
+  resolveLoginUserByUsernameOrCpf,
   validateFirstMasterSetupInput,
   validateSelfRegistrationInput,
 } from '../utils/loginAccess';
@@ -370,43 +368,54 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     const cleanIdentifier = loginIdentifier.trim();
     if (!cleanIdentifier || !password) {
-      setError('Informe seu nome de usuário ou CPF e a senha de acesso.');
+      setError('Informe seu usuário ou CPF e sua senha.');
       return;
     }
 
     setLoading(true);
     try {
-      const found = findAuthUserByLoginOrCpf(users, team, cleanIdentifier);
-      if (!found) {
+      const resolution = resolveLoginUserByUsernameOrCpf(users, team, cleanIdentifier);
+      if (resolution.status === 'invalid_cpf') {
+        setError(resolution.error || 'CPF inválido. Verifique os 11 dígitos informados.');
+        return;
+      }
+
+      if (resolution.status !== 'matched' || !resolution.user) {
+        // Only reveal pending/blocked external registration status when the submitted
+        // password matches the request's stored hash (prevents CPF/username enumeration)
         const pendingOrBlocked = findPendingOrBlockedExternalRequestByIdentifier(
           portalRequests,
           cleanIdentifier,
         );
-        if (pendingOrBlocked) {
-          if (pendingOrBlocked.status === 'pendente') {
-            setError(
-              `Seu cadastro${
-                pendingOrBlocked.protocolo ? ` (${pendingOrBlocked.protocolo})` : ''
-              } para "${pendingOrBlocked.empresa}" está aguardando liberação e vínculo pelo Auditor Master.`,
-            );
-          } else {
-            setError(
-              `O acesso solicitado para "${pendingOrBlocked.empresa}" está bloqueado. Procure o Auditor Master do escritório.`,
-            );
+        if (pendingOrBlocked?.passwordSalt && pendingOrBlocked?.passwordHash) {
+          const matchesPendingPass = await verifySaltedCredentials(
+            password,
+            pendingOrBlocked.passwordSalt,
+            pendingOrBlocked.passwordHash,
+          );
+          if (matchesPendingPass) {
+            if (pendingOrBlocked.status === 'pendente') {
+              setError(
+                `Seu cadastro${
+                  pendingOrBlocked.protocolo ? ` (${pendingOrBlocked.protocolo})` : ''
+                } para "${pendingOrBlocked.empresa}" aguarda liberação pelo Administrador Master.`,
+              );
+            } else {
+              setError(
+                `O acesso solicitado para "${pendingOrBlocked.empresa}" está bloqueado. Procure o Administrador Master.`,
+              );
+            }
+            return;
           }
-          return;
         }
-        setError('Usuário, CPF ou senha incorretos.');
+        setError(GENERIC_LOGIN_ERROR);
         return;
       }
 
+      const found = resolution.user;
       const linkedTeam = team.find(
         (m) => m.id === found.id || m.user.toLowerCase() === found.user.toLowerCase(),
       );
-      if (found.ativo === false || linkedTeam?.ativo === false) {
-        setError('Este usuário está desativado. Procure o Auditor Master do escritório.');
-        return;
-      }
 
       // Enforce 5-attempt security lockout (unlock exclusively by Auditor Master)
       if (isUserLockedByFailedAttempts(found, linkedTeam)) {
@@ -423,13 +432,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           setError(
             `Acesso bloqueado após ${MAX_FAILED_LOGIN_ATTEMPTS} tentativas incorretas. Solicite o desbloqueio ao Administrador Master.`,
           );
-        } else if (lockResult && lockResult.remainingAttempts > 0) {
-          setError(
-            `Senha incorreta. Restam ${lockResult.remainingAttempts} tentativa(s) antes do bloqueio automático.`,
-          );
         } else {
-          setError('Usuário, CPF ou senha incorretos.');
+          // Never reveal whether the username/CPF exists or how many attempts remain
+          setError(GENERIC_LOGIN_ERROR);
         }
+        return;
+      }
+
+      if (found.ativo === false || linkedTeam?.ativo === false) {
+        setError('Este usuário está desativado. Procure o Administrador Master.');
         return;
       }
 
@@ -843,36 +854,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const activeHeading = useMemo(() => {
     if (isSetup) {
       return {
-        title: 'Configurar Auditor Master',
-        subtitle:
-          'Crie a conta principal do escritório com nome de usuário e CPF válido.',
+        title: 'Configurar Administrador Master',
+        subtitle: 'Crie a conta principal do escritório para iniciar.',
       };
     }
     if (mode === 'force_change_password') {
       return {
         title: 'Definir nova senha',
-        subtitle: 'Sua senha foi revogada pelo Auditor Master. Cadastre uma nova senha pessoal.',
+        subtitle: 'Sua senha foi revogada pelo Administrador Master. Cadastre uma nova senha.',
       };
     }
     if (mode === 'register') {
       return {
-        title: 'Cadastrar novo acesso',
-        subtitle:
-          'Preencha seus dados com CPF válido e nome de usuário único para liberação.',
+        title: 'Solicitar cadastro',
+        subtitle: 'Preencha seus dados para liberação e vínculo pelo Administrador Master.',
       };
     }
     if (mode === 'recover') {
       return {
         title: 'Recuperar senha',
-        subtitle:
-          'Valide sua identidade por nome de usuário ou CPF para redefinir por e-mail cadastrado.',
+        subtitle: 'Informe seu usuário ou CPF para validar e redefinir o acesso.',
       };
     }
     if (mode === 'request_revocation') {
       return {
         title: 'Solicitar revogação ao Master',
-        subtitle:
-          'Somente o Auditor Master pode revogar senhas quando não for possível recuperar por e-mail.',
+        subtitle: 'Use esta opção caso não tenha acesso ao e-mail ou celular cadastrado.',
       };
     }
     if (mode === 'two_factor') {
@@ -882,25 +889,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       };
     }
     return {
-      title: 'Entrar no sistema',
-      subtitle: 'Acesse com seu nome de usuário ou CPF e senha individual.',
+      title: 'Acessar conta',
+      subtitle: '',
     };
   }, [isSetup, mode]);
 
-  const showPrimaryTabs =
-    !isSetup && mode !== 'force_change_password' && mode !== 'two_factor';
-  const activeTabKey: 'login' | 'register' | 'recover' =
-    mode === 'register'
-      ? 'register'
-      : mode === 'recover' || mode === 'request_revocation'
-        ? 'recover'
-        : 'login';
+  const showBackToLogin =
+    !isSetup &&
+    (mode === 'register' ||
+      mode === 'recover' ||
+      mode === 'request_revocation' ||
+      mode === 'two_factor');
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] dark:bg-[#071122] text-[#0B1F3A] dark:text-[#F1F5FB] flex flex-col justify-center">
-      <div className="w-full max-w-6xl mx-auto px-4 py-6 sm:px-6 sm:py-10 lg:px-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-stretch">
-          {/* Left Executive Institutional Panel (Navy, Gold & White) */}
+      <div className="w-full max-w-5xl mx-auto px-4 py-6 sm:px-6 sm:py-10 lg:px-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
+          {/* Left Institutional Brand Panel (Navy, Gold & White) */}
           <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between rounded-2xl bg-[#0B1F3A] text-white border border-[#C89B3C]/30 p-8 xl:p-9 shadow-[0_24px_54px_-28px_rgba(11,31,58,0.65)]">
             <div className="space-y-6">
               <div className="flex items-center gap-3.5">
@@ -918,67 +923,39 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     data-testid="login-institutional-subtitle"
                     className="text-xs font-semibold text-[#E5BD59] mt-0.5 leading-snug"
                   >
-                    Plataforma de Gestão Contábil, Fiscal e Financeiro
+                    Gestão Contábil, Fiscal e Financeira
                   </div>
                 </div>
               </div>
 
-              <div className="h-[2px] w-14 bg-[#C89B3C]" aria-hidden="true" />
+              <div className="h-[2px] w-12 bg-[#C89B3C]" aria-hidden="true" />
 
-              <div className="space-y-3">
-                <h1
-                  data-testid="login-institutional-tagline"
-                  className="font-display text-3xl xl:text-[32px] font-extrabold tracking-tight text-white leading-[1.18]"
-                >
-                  Acesso seguro para escritório e clientes.
-                </h1>
-                <p className="text-sm text-[#C8D6EA] leading-relaxed">
-                  Identifique-se com seu <strong className="text-white font-semibold">nome de usuário</strong> ou <strong className="text-white font-semibold">CPF</strong>. O ambiente financeiro, fiscal e contábil é carregado automaticamente conforme sua empresa e perfil.
-                </p>
-              </div>
+              <h1
+                data-testid="login-institutional-tagline"
+                className="font-display text-[28px] xl:text-[30px] font-extrabold tracking-tight text-white leading-[1.2] text-balance"
+              >
+                Acesso seguro para escritório e empresas.
+              </h1>
             </div>
 
-            <div className="border-t border-white/15 pt-6 space-y-4 mt-8">
-              <div className="flex items-start gap-3">
-                <UserCheck className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    Login por usuário ou CPF
-                  </div>
-                  <p className="text-xs text-[#B6C7DF] mt-0.5">
-                    Detecção automática com ou sem pontuação, preservando todos os cadastros ativos.
-                  </p>
-                </div>
+            <div className="border-t border-white/15 pt-5 space-y-3.5 mt-8 text-xs text-[#C8D6EA]">
+              <div className="flex items-center gap-2.5">
+                <UserCheck className="h-4 w-4 text-[#D4AF37] shrink-0" aria-hidden="true" />
+                <span>Acesso unificado por usuário ou CPF</span>
               </div>
-
-              <div className="flex items-start gap-3">
-                <Building2 className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    Isolamento financeiro por empresa
-                  </div>
-                  <p className="text-xs text-[#B6C7DF] mt-0.5">
-                    Contas a Pagar, Contas a Receber e Fluxo de Caixa individualizados com conciliação integrada.
-                  </p>
-                </div>
+              <div className="flex items-center gap-2.5">
+                <Building2 className="h-4 w-4 text-[#D4AF37] shrink-0" aria-hidden="true" />
+                <span>Ambiente financeiro isolado por empresa</span>
               </div>
-
-              <div className="flex items-start gap-3">
-                <ShieldCheck className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    Proteção contra acessos indevidos
-                  </div>
-                  <p className="text-xs text-[#B6C7DF] mt-0.5">
-                    Bloqueio após 5 tentativas incorretas com desbloqueio exclusivo pelo Administrador Master e suporte a 2FA.
-                  </p>
-                </div>
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="h-4 w-4 text-[#D4AF37] shrink-0" aria-hidden="true" />
+                <span>Bloqueio automático e verificação em 2 etapas</span>
               </div>
             </div>
           </aside>
 
-          {/* Right Auth Surface (Pure White Elevated Card with Navy/Gold Accents) */}
-          <main className="lg:col-span-7 w-full max-w-xl mx-auto lg:max-w-none flex flex-col justify-center">
+          {/* Right Auth Card (Pure White with Navy/Gold Accents) */}
+          <main className="lg:col-span-7 w-full max-w-lg mx-auto lg:max-w-none flex flex-col justify-center">
             <div className="rounded-2xl border border-[#D8E1EE] dark:border-[#1E3558] bg-white dark:bg-[#0D1B33] shadow-[0_20px_50px_-28px_rgba(11,31,58,0.28)] dark:shadow-black/45 overflow-hidden">
               <div
                 className="h-[3px] w-full bg-gradient-to-r from-[#0B1F3A] via-[#C89B3C] to-[#0B1F3A]"
@@ -996,25 +973,42 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       APEX Inteligência Empresarial
                     </div>
                     <div className="text-[11px] font-semibold text-[#E5BD59] leading-snug">
-                      Plataforma de Gestão Contábil, Fiscal e Financeiro
-                    </div>
-                    <div className="text-[11px] text-[#C8D6EA] mt-0.5">
-                      Acesso seguro para escritório e clientes.
+                      Gestão Contábil, Fiscal e Financeira
                     </div>
                   </div>
                 </div>
               </div>
 
-              <div className="p-5 sm:p-8">
+              <div className="p-6 sm:p-8 lg:p-9">
+                {showBackToLogin && (
+                  <button
+                    type="button"
+                    data-testid="auth-back-to-login-btn"
+                    onClick={() => {
+                      if (mode === 'two_factor') {
+                        setTwoFactorUser(null);
+                        setTwoFactorChallengeId('');
+                      }
+                      switchMode('login');
+                    }}
+                    className="mb-4 inline-flex items-center gap-1.5 text-xs font-semibold text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-[#E5BD59] transition cursor-pointer"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Voltar para o login</span>
+                  </button>
+                )}
+
                 {/* Form Heading & Theme Toggle */}
-                <div className="flex items-center justify-between gap-3 mb-5 lg:mb-6">
+                <div className="flex items-start justify-between gap-3 mb-6">
                   <div className="min-w-0">
                     <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-[#0B1F3A] dark:text-white leading-tight">
                       {activeHeading.title}
                     </h2>
-                    <p className="text-xs sm:text-[13px] text-[#4A5E7A] dark:text-[#9DB2CE] mt-1">
-                      {activeHeading.subtitle}
-                    </p>
+                    {activeHeading.subtitle && (
+                      <p className="text-xs sm:text-[13px] text-[#4A5E7A] dark:text-[#9DB2CE] mt-1">
+                        {activeHeading.subtitle}
+                      </p>
+                    )}
                   </div>
 
                   {onCycleTheme && (
@@ -1038,64 +1032,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   )}
                 </div>
 
-                {/* 3-Option Segmented Navigation: ENTRAR | CADASTRAR | ESQUECI MINHA SENHA */}
-                {showPrimaryTabs && (
-                  <div
-                    role="tablist"
-                    aria-label="Opções de acesso ao sistema"
-                    className="grid grid-cols-3 gap-1 rounded-xl bg-[#EEF3FA] dark:bg-[#091529] p-1 border border-[#D8E1EE] dark:border-[#1E3558] mb-6"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTabKey === 'login'}
-                      data-testid="auth-tab-login"
-                      onClick={() => switchMode('login')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
-                        activeTabKey === 'login'
-                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
-                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
-                      }`}
-                    >
-                      <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>Entrar</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTabKey === 'register'}
-                      data-testid="auth-tab-register"
-                      onClick={() => switchMode('register')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
-                        activeTabKey === 'register'
-                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
-                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
-                      }`}
-                    >
-                      <UserPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>Cadastrar</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTabKey === 'recover'}
-                      data-testid="auth-tab-recover"
-                      onClick={() => switchMode('recover')}
-                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#C89B3C]/50 ${
-                        activeTabKey === 'recover'
-                          ? 'bg-[#0B1F3A] dark:bg-[#C89B3C] text-white dark:text-[#0B1F3A] shadow-xs'
-                          : 'text-[#4A5E7A] dark:text-[#9DB2CE] hover:text-[#0B1F3A] dark:hover:text-white'
-                      }`}
-                    >
-                      <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span className="sm:hidden">Recuperar</span>
-                      <span className="hidden sm:inline whitespace-nowrap">Esqueci a senha</span>
-                    </button>
-                  </div>
-                )}
-
                 {/* Global Feedback Banners */}
                 {error && (
                   <div
@@ -1112,9 +1048,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <div
                     role="status"
                     data-testid="auth-info-banner"
-                    className="mb-5 rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50 dark:bg-teal-950/40 px-3.5 py-3 text-xs sm:text-[13px] font-medium text-teal-900 dark:text-teal-200 flex items-start gap-2.5"
+                    className="mb-5 rounded-xl border border-[#C89B3C]/40 bg-[#FBF7EC] dark:bg-[#162238] px-3.5 py-3 text-xs sm:text-[13px] font-medium text-[#0B1F3A] dark:text-[#F1F5FB] flex items-start gap-2.5"
                   >
-                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-teal-600 dark:text-teal-400" />
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#C89B3C]" />
                     <span>{infoMsg}</span>
                   </div>
                 )}
@@ -1304,12 +1240,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </form>
                 )}
 
-                {/* ==================== TAB 1: ENTRAR (USERNAME OR CPF) ==================== */}
+                {/* ==================== LOGIN (SINGLE FIELD: USUÁRIO OU CPF) ==================== */}
                 {!isSetup && mode === 'login' && (
                   <form onSubmit={handleLoginSubmit} className="space-y-4">
                     <div>
                       <label htmlFor="login-identifier" className={LABEL_CLASS}>
-                        Nome de usuário ou CPF
+                        Usuário ou CPF
                       </label>
                       <input
                         id="login-identifier"
@@ -1317,22 +1253,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         type="text"
                         value={loginIdentifier}
                         onChange={(e) => setLoginIdentifier(e.target.value)}
-                        placeholder="Ex.: mario ou 000.000.000-00"
+                        placeholder="mario ou 000.000.000-00"
                         className={INPUT_CLASS}
                         autoComplete="username"
                         autoFocus
                         required
                       />
-                      {loginDetection.kind !== 'empty' && (
+                      {loginDetection.kind === 'cpf_invalid' && (
                         <p
                           data-testid="login-identifier-hint"
-                          className={`text-[11px] font-medium mt-1.5 ${
-                            loginDetection.kind === 'cpf'
-                              ? 'text-teal-700 dark:text-teal-400 font-mono tabular-nums'
-                              : loginDetection.kind === 'cpf_incomplete'
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-slate-500 dark:text-slate-400'
-                          }`}
+                          className="text-[11px] font-medium mt-1.5 text-rose-600 dark:text-rose-400"
                         >
                           {loginDetection.hint}
                         </p>
@@ -1343,14 +1273,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       <div className="flex items-center justify-between gap-2 mb-1.5">
                         <label
                           htmlFor="login-password"
-                          className="text-xs font-semibold text-slate-700 dark:text-slate-300"
+                          className="text-xs font-semibold text-[#1E3558] dark:text-[#C8D6EA]"
                         >
                           Senha
                         </label>
                         <button
                           type="button"
+                          data-testid="login-forgot-password-btn"
                           onClick={() => switchMode('recover', loginIdentifier)}
-                          className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                          className="text-xs font-semibold text-[#9A6F10] dark:text-[#E5BD59] hover:underline cursor-pointer"
                         >
                           Esqueci minha senha
                         </button>
@@ -1369,9 +1300,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         />
                         <button
                           type="button"
+                          data-testid="login-toggle-password-btn"
                           onClick={() => setShowPassword((prev) => !prev)}
                           aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-[#0B1F3A] dark:hover:text-[#E5BD59] cursor-pointer"
                         >
                           {showPassword ? (
                             <EyeOff className="h-4 w-4" />
@@ -1388,17 +1320,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       data-testid="login-submit-btn"
                       className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold shadow-sm transition disabled:opacity-60 cursor-pointer"
                     >
-                      {loading ? 'Validando credenciais...' : 'Entrar no sistema'}
+                      {loading ? 'Entrando...' : 'Entrar'}
                     </button>
 
-                    <div className="pt-4 border-t border-[#E3EAF4] dark:border-[#1E3558] flex flex-wrap items-center justify-between gap-2 text-xs text-[#4A5E7A] dark:text-[#9DB2CE]">
-                      <span>Ainda não possui acesso?</span>
+                    <div className="pt-4 border-t border-[#E3EAF4] dark:border-[#1E3558] flex items-center justify-between gap-2 text-xs text-[#4A5E7A] dark:text-[#9DB2CE]">
+                      <span>Primeiro acesso?</span>
                       <button
                         type="button"
+                        data-testid="auth-open-register-btn"
                         onClick={() => switchMode('register')}
                         className="font-bold text-[#0B1F3A] dark:text-[#E5BD59] hover:underline cursor-pointer"
                       >
-                        Criar cadastro de usuário
+                        Solicitar cadastro
                       </button>
                     </div>
                   </form>
@@ -1450,9 +1383,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                             setLoginIdentifier(regSuccess.username);
                             switchMode('login');
                           }}
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
                         >
-                          Voltar para Entrar
+                          Voltar para o login
                         </button>
                       </div>
                     ) : (
@@ -1720,7 +1653,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           type="submit"
                           disabled={loading}
                           data-testid="register-submit-btn"
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold shadow-sm transition disabled:opacity-60 cursor-pointer"
                         >
                           {loading ? 'Enviando cadastro...' : 'Enviar cadastro para liberação'}
                         </button>
@@ -1729,14 +1662,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </>
                 )}
 
-                {/* ==================== TAB 3: ESQUECI MINHA SENHA ==================== */}
+                {/* ==================== ESQUECI MINHA SENHA ==================== */}
                 {!isSetup && mode === 'recover' && (
                   <div className="space-y-4">
                     {recoveryStep === 'identify' && (
                       <form onSubmit={handleRecoveryIdentify} className="space-y-4">
                         <div>
                           <label htmlFor="recover-identifier" className={LABEL_CLASS}>
-                            Nome de usuário ou CPF cadastrado
+                            Usuário ou CPF
                           </label>
                           <input
                             id="recover-identifier"
@@ -1744,7 +1677,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                             type="text"
                             value={recoveryIdentifier}
                             onChange={(e) => setRecoveryIdentifier(e.target.value)}
-                            placeholder="Ex.: mario ou 000.000.000-00"
+                            placeholder="mario ou 000.000.000-00"
                             className={INPUT_CLASS}
                             autoFocus
                             required
@@ -1754,9 +1687,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         <button
                           type="submit"
                           data-testid="recover-continue-btn"
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
                         >
-                          Localizar cadastro
+                          Continuar
                         </button>
 
                         <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
@@ -1766,7 +1699,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           <button
                             type="button"
                             onClick={() => switchMode('request_revocation', recoveryIdentifier)}
-                            className="font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                            className="font-bold text-[#9A6F10] dark:text-[#D4AF37] hover:underline cursor-pointer"
                           >
                             Solicitar ao Auditor Master
                           </button>
@@ -1802,15 +1735,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                                 }}
                                 className={`rounded-xl border p-3 text-left transition cursor-pointer ${
                                   recoveryChannel === 'email'
-                                    ? 'border-teal-600 dark:border-teal-400 bg-teal-50/70 dark:bg-teal-950/40'
-                                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                                    ? 'border-[#C89B3C] bg-[#FBF7EC] dark:bg-[#162238]'
+                                    : 'border-[#D8E1EE] dark:border-[#243B60] hover:border-[#C89B3C]/60'
                                 }`}
                               >
-                                <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-                                  <Mail className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                <div className="flex items-center gap-2 text-xs font-bold text-[#0B1F3A] dark:text-white">
+                                  <Mail className="h-3.5 w-3.5 text-[#C89B3C]" />
                                   <span>E-mail cadastrado</span>
                                 </div>
-                                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate">
+                                <div className="text-[11px] font-mono text-[#4A5E7A] dark:text-[#9DB2CE] mt-1 truncate">
                                   {recoveryProfile.maskedEmail}
                                 </div>
                               </button>
@@ -1827,15 +1760,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                                 }}
                                 className={`rounded-xl border p-3 text-left transition cursor-pointer ${
                                   recoveryChannel === 'phone'
-                                    ? 'border-teal-600 dark:border-teal-400 bg-teal-50/70 dark:bg-teal-950/40'
-                                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                                    ? 'border-[#C89B3C] bg-[#FBF7EC] dark:bg-[#162238]'
+                                    : 'border-[#D8E1EE] dark:border-[#243B60] hover:border-[#C89B3C]/60'
                                 }`}
                               >
-                                <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-                                  <Smartphone className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                <div className="flex items-center gap-2 text-xs font-bold text-[#0B1F3A] dark:text-white">
+                                  <Smartphone className="h-3.5 w-3.5 text-[#C89B3C]" />
                                   <span>Celular cadastrado</span>
                                 </div>
-                                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 mt-1">
+                                <div className="text-[11px] font-mono text-[#4A5E7A] dark:text-[#9DB2CE] mt-1">
                                   {recoveryProfile.maskedPhone}
                                 </div>
                               </button>
@@ -1846,7 +1779,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         <div>
                           <label htmlFor="recover-contact" className={LABEL_CLASS}>
                             {recoveryChannel === 'email'
-                              ? 'Confirme seu e-mail completo para validar a identidade'
+                              ? 'Confirme seu e-mail completo'
                               : 'Confirme seu número de celular com DDD'}
                           </label>
                           <input
@@ -1878,7 +1811,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                               clearFeedback();
                               setRecoveryStep('identify');
                             }}
-                            className="sm:w-auto min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+                            className="sm:w-auto min-h-[44px] rounded-xl border border-[#CBD7E8] dark:border-[#243B60] px-4 py-2.5 text-xs font-bold text-[#4A5E7A] dark:text-[#9DB2CE] hover:bg-[#F4F7FC] dark:hover:bg-[#132542] transition cursor-pointer"
                           >
                             Voltar
                           </button>
@@ -1886,15 +1819,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                             type="submit"
                             disabled={loading}
                             data-testid="recover-send-code-btn"
-                            className="flex-1 min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
+                            className="flex-1 min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition disabled:opacity-60 cursor-pointer"
                           >
                             {loading ? 'Enviando código...' : 'Enviar código de verificação'}
                           </button>
                         </div>
 
                         {(recoveryDispatchUnavailable || true) && (
-                          <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
-                            <span className="text-slate-500 dark:text-slate-400">
+                          <div className="pt-3 border-t border-[#E3EAF4] dark:border-[#1E3558] flex items-center justify-between gap-2 text-xs">
+                            <span className="text-[#4A5E7A] dark:text-[#9DB2CE]">
                               Não consegue receber o código?
                             </span>
                             <button
@@ -1902,9 +1835,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                               onClick={() =>
                                 switchMode('request_revocation', recoveryProfile.authUser.user)
                               }
-                              className="font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                              className="font-bold text-[#9A6F10] dark:text-[#E5BD59] hover:underline cursor-pointer"
                             >
-                              Solicitar revogação ao Auditor Master
+                              Solicitar revogação ao Master
                             </button>
                           </div>
                         )}
@@ -1914,7 +1847,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     {recoveryStep === 'verify' && recoveryProfile && (
                       <form onSubmit={handleRecoveryVerifyAndReset} className="space-y-4">
                         {recoveryDeliveryNote && (
-                          <div className="rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50/80 dark:bg-teal-950/40 px-3.5 py-2.5 text-xs text-teal-900 dark:text-teal-200">
+                          <div className="rounded-xl border border-[#C89B3C]/40 bg-[#FBF7EC] dark:bg-[#162238] px-3.5 py-2.5 text-xs text-[#0B1F3A] dark:text-[#F1F5FB]">
                             {recoveryDeliveryNote}
                           </div>
                         )}
@@ -1973,7 +1906,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         <button
                           type="submit"
                           disabled={loading}
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition disabled:opacity-60 cursor-pointer"
                         >
                           {loading ? 'Validando...' : 'Redefinir senha'}
                         </button>
@@ -1987,16 +1920,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           <div>
                             <div className="font-bold text-sm">Senha redefinida com sucesso</div>
                             <p className="mt-1">
-                              Você já pode entrar normalmente utilizando seu nome de usuário ou CPF e a nova senha.
+                              Você já pode entrar normalmente com seu usuário ou CPF e a nova senha.
                             </p>
                           </div>
                         </div>
                         <button
                           type="button"
                           onClick={() => switchMode('login')}
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
                         >
-                          Ir para Entrar
+                          Voltar para o login
                         </button>
                       </div>
                     )}
@@ -2008,13 +1941,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <div className="space-y-4">
                     {revocationResult ? (
                       <div className="space-y-4">
-                        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/35 p-4 text-xs text-amber-950 dark:text-amber-200 space-y-2">
+                        <div className="rounded-xl border border-[#C89B3C]/40 bg-[#FBF7EC] dark:bg-[#162238] p-4 text-xs text-[#0B1F3A] dark:text-[#F1F5FB] space-y-2">
                           <div className="flex items-center gap-2 font-bold text-sm">
-                            <ShieldAlert className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <ShieldAlert className="h-5 w-5 text-[#C89B3C] shrink-0" />
                             <span>
                               {revocationResult.reusedExisting
                                 ? 'Solicitação já registrada'
-                                : 'Solicitação enviada ao Auditor Master'}
+                                : 'Solicitação enviada ao Administrador Master'}
                             </span>
                           </div>
                           <p>
@@ -2022,23 +1955,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                             <strong className="font-mono tabular-nums">
                               {revocationResult.protocol}
                             </strong>
-                            . O Auditor Master analisará o pedido e poderá revogar sua senha atual gerando uma credencial temporária.
+                            . O Administrador Master analisará o pedido e poderá revogar sua senha atual.
                           </p>
                         </div>
 
                         <button
                           type="button"
                           onClick={() => switchMode('login')}
-                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
                         >
-                          Voltar para Entrar
+                          Voltar para o login
                         </button>
                       </div>
                     ) : (
                       <form onSubmit={handleRevocationSubmit} className="space-y-4">
                         <div>
                           <label htmlFor="rev-identifier" className={LABEL_CLASS}>
-                            Nome de usuário ou CPF *
+                            Usuário ou CPF *
                           </label>
                           <input
                             id="rev-identifier"
@@ -2094,7 +2027,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           </button>
                           <button
                             type="submit"
-                            className="flex-1 min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                            className="flex-1 min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
                           >
                             Registrar pedido ao Auditor Master
                           </button>
