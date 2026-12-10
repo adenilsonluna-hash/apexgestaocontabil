@@ -1,43 +1,60 @@
-import { ChangeEvent, FormEvent, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
+  Building2,
   CheckCircle2,
+  Eye,
+  EyeOff,
   KeyRound,
+  Lock,
   Mail,
+  Moon,
   Phone,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Sun,
+  SunMoon,
   Upload,
+  UserCheck,
+  UserPlus,
 } from 'lucide-react';
-import { BrandLogo } from './BrandLogo';
-import { TypedDocumentInput } from './MaskedInputs';
 import {
   BrandSettings,
+  Client,
   LocalUser,
   PasswordRecoveryChannel,
   PasswordRevocationRequest,
   PortalRequest,
   TeamMember,
+  ThemeMode,
+  UserRole,
 } from '../types/apex';
-import { DocumentKind } from '../utils/brDocuments';
-import { findPendingOrBlockedExternalRequestByIdentifier } from '../utils/externalUserOnboarding';
-import { DEFAULT_STAFF_PERMISSIONS } from '../utils/finance';
-import { uid } from '../utils/format';
+import { formatCnpj, formatCpf, validateCpf } from '../utils/brDocuments';
+import { DEFAULT_PERMISSIONS } from '../utils/finance';
+import { hashPassword } from '../utils/storage';
+import {
+  EXTERNAL_USER_ALLOWED_ROLES,
+  findPendingOrBlockedExternalRequestByIdentifier,
+  generateExternalUserRequestProtocol,
+  isExternalClientCompany,
+} from '../utils/externalUserOnboarding';
+import { todayIso, uid } from '../utils/format';
+import {
+  detectLoginIdentifier,
+  findAuthUserByLoginOrCpf,
+  validateFirstMasterSetupInput,
+  validateSelfRegistrationInput,
+} from '../utils/loginAccess';
 import {
   formatBrPhoneInput,
-  isValidBrPhone,
-  isValidRecoveryEmail,
   matchesRegisteredRecoveryChannel,
-  normalizeBrPhoneDigits,
-  normalizeRecoveryEmail,
-  ResolvedRecoveryProfile,
   resolveUserRecoveryProfile,
 } from '../utils/passwordRecovery';
-import { hashPassword } from '../utils/storage';
-import { detectDocType, findAuthUserByIdentifier, formatDocIdentifier } from '../utils/users';
-
-type AuthScreenMode = 'login' | 'recover' | 'request_revocation' | 'force_change_password';
-type RecoverStep = 'identify' | 'verify_code' | 'done';
+import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
+import { DEFAULT_MODULES_BY_ROLE } from '../utils/teamAccess';
+import { BrandLogo } from './BrandLogo';
 
 export interface RevocationRequestSubmission {
   identifier: string;
@@ -48,17 +65,21 @@ export interface RevocationRequestSubmission {
 
 export interface RevocationSubmissionOutcome {
   ok: boolean;
-  error?: string;
   request?: PasswordRevocationRequest;
+  protocol?: string;
   reusedExisting?: boolean;
+  error?: string;
 }
 
 interface LoginScreenProps {
   users: LocalUser[];
-  team?: TeamMember[];
+  team: TeamMember[];
+  clients?: Client[];
   portalRequests?: PortalRequest[];
-  officeName?: string;
+  officeName: string;
   brand?: BrandSettings;
+  themeMode?: ThemeMode;
+  onCycleTheme?: () => void;
   onCreateFirstAdmin: (user: LocalUser) => void;
   onLoginSuccess: (user: LocalUser) => void;
   onCompletePasswordReset: (
@@ -69,1211 +90,1917 @@ interface LoginScreenProps {
   onRequestPasswordRevocation: (
     payload: RevocationRequestSubmission,
   ) => RevocationSubmissionOutcome;
+  onRegisterNewUserRequest?: (
+    request: PortalRequest,
+  ) => { ok: true; protocol: string } | { ok: false; error: string };
   onImportInitialSnapshot?: (
     fileName: string,
     rawText: string,
   ) => Promise<{ ok: boolean; message: string }>;
 }
 
-export function LoginScreen({
+type AuthScreenMode =
+  | 'login'
+  | 'register'
+  | 'recover'
+  | 'request_revocation'
+  | 'force_change_password';
+type RecoveryStep = 'identify' | 'channel' | 'verify' | 'done';
+
+const INPUT_CLASS =
+  'w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/90 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none focus:border-teal-600 dark:focus:border-teal-400 focus:ring-2 focus:ring-teal-500/20 transition';
+
+const LABEL_CLASS = 'block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5';
+
+const createSaltedCredentials = async (password: string): Promise<{ salt: string; h: string }> => {
+  const salt = `${uid()}${uid()}`;
+  const h = await hashPassword(password, salt);
+  return { salt, h };
+};
+
+const verifySaltedCredentials = async (
+  password: string,
+  salt: string,
+  expectedHash: string,
+): Promise<boolean> => {
+  const computed = await hashPassword(password, salt);
+  return computed === expectedHash;
+};
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({
   users,
-  team = [],
+  team,
+  clients = [],
   portalRequests = [],
-  officeName = 'APEX Gestão Contábil Inteligente',
+  officeName,
   brand,
+  themeMode = 'light',
+  onCycleTheme,
   onCreateFirstAdmin,
   onLoginSuccess,
   onCompletePasswordReset,
   onRequestPasswordRevocation,
+  onRegisterNewUserRequest,
   onImportInitialSnapshot,
-}: LoginScreenProps) {
+}) => {
   const isSetup = users.length === 0;
-  const setupImportInputRef = useRef<HTMLInputElement | null>(null);
-  const [importingSnapshot, setImportingSnapshot] = useState(false);
+  const externalCompanies = useMemo(
+    () => clients.filter((c) => isExternalClientCompany(c) && c.st !== 'inativo'),
+    [clients],
+  );
 
+  // Navigation mode
   const [mode, setMode] = useState<AuthScreenMode>('login');
+  const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  // Setup & login state
-  const [nome, setNome] = useState('');
-  const [docType, setDocType] = useState<DocumentKind>('cpf');
-  const [documento, setDocumento] = useState('');
+  // Login / Initial Setup state
+  const [setupNome, setSetupNome] = useState('');
+  const [setupCpf, setSetupCpf] = useState('');
+  const [setupUsername, setSetupUsername] = useState('');
   const [setupEmail, setSetupEmail] = useState('');
-  const [setupPhone, setSetupPhone] = useState('');
-  const [username, setUsername] = useState('');
+  const [setupTelefone, setSetupTelefone] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [error, setError] = useState('');
-  const [infoNotice, setInfoNotice] = useState('');
-  const [fails, setFails] = useState(0);
-  const [lockUntil, setLockUntil] = useState(0);
+  const [showPassword, setShowPassword] = useState(false);
 
-  // Forced password change after Auditor Master revocation
-  const [pendingPasswordChangeUser, setPendingPasswordChangeUser] = useState<LocalUser | null>(null);
-  const [forcedNewPassword, setForcedNewPassword] = useState('');
-  const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
+  // Self-registration state (Cadastrar tab)
+  const [regNome, setRegNome] = useState('');
+  const [regCpf, setRegCpf] = useState('');
+  const [regUsername, setRegUsername] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regTelefone, setRegTelefone] = useState('');
+  const [regCargo, setRegCargo] = useState('');
+  const [regCompanyId, setRegCompanyId] = useState<string>(
+    externalCompanies[0]?.id || '__other__',
+  );
+  const [regCompanyName, setRegCompanyName] = useState('');
+  const [regCompanyCnpj, setRegCompanyCnpj] = useState('');
+  const [regRole, setRegRole] = useState<Exclude<UserRole, 'auditor'>>('basico');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
+  const [regSuccess, setRegSuccess] = useState<{
+    protocol: string;
+    username: string;
+    cpf: string;
+    companyName: string;
+  } | null>(null);
 
-  // Recovery flow state
-  const [recoverStep, setRecoverStep] = useState<RecoverStep>('identify');
-  const [recoverIdentifier, setRecoverIdentifier] = useState('');
-  const [resolvedProfile, setResolvedProfile] = useState<ResolvedRecoveryProfile | null>(null);
-  const [selectedChannel, setSelectedChannel] = useState<PasswordRecoveryChannel>('email');
-  const [contactConfirmation, setContactConfirmation] = useState('');
-  const [dispatchLoading, setDispatchLoading] = useState(false);
-  const [challengeToken, setChallengeToken] = useState('');
-  const [deliveryUnavailableDetail, setDeliveryUnavailableDetail] = useState('');
+  // Import snapshot state (initial setup)
+  const [importingSnapshot, setImportingSnapshot] = useState(false);
+  const snapshotInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Password recovery state
+  const [recoveryStep, setRecoveryStep] = useState<RecoveryStep>('identify');
+  const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
+  const [recoveryChannel, setRecoveryChannel] = useState<PasswordRecoveryChannel>('email');
+  const [recoveryTypedContact, setRecoveryTypedContact] = useState('');
+  const [recoveryChallengeId, setRecoveryChallengeId] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
   const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
   const [recoveryConfirmPassword, setRecoveryConfirmPassword] = useState('');
-  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [recoveryDeliveryNote, setRecoveryDeliveryNote] = useState('');
+  const [recoveryDispatchUnavailable, setRecoveryDispatchUnavailable] = useState(false);
 
   // Auditor Master revocation request state
-  const [revIdentifier, setRevIdentifier] = useState('');
-  const [revMotivo, setRevMotivo] = useState('');
-  const [revContatoRetorno, setRevContatoRetorno] = useState('');
-  const [revCanalTentado, setRevCanalTentado] = useState<PasswordRecoveryChannel | 'nenhum'>('nenhum');
-  const [submittedRevocation, setSubmittedRevocation] = useState<{
-    request: PasswordRevocationRequest;
-    reusedExisting: boolean;
+  const [revocationIdentifier, setRevocationIdentifier] = useState('');
+  const [revocationMotivo, setRevocationMotivo] = useState('');
+  const [revocationContact, setRevocationContact] = useState('');
+  const [revocationResult, setRevocationResult] = useState<{
+    protocol: string;
+    reusedExisting?: boolean;
   } | null>(null);
 
-  const resetRecoveryState = () => {
-    setRecoverStep('identify');
-    setResolvedProfile(null);
-    setContactConfirmation('');
-    setChallengeToken('');
-    setDeliveryUnavailableDetail('');
-    setRecoveryCode('');
-    setRecoveryNewPassword('');
-    setRecoveryConfirmPassword('');
+  // Forced password change state (after Master revocation)
+  const [forcedUser, setForcedUser] = useState<LocalUser | null>(null);
+  const [forcedNewPassword, setForcedNewPassword] = useState('');
+  const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
+
+  const loginDetection = useMemo(
+    () => detectLoginIdentifier(loginIdentifier),
+    [loginIdentifier],
+  );
+
+  const recoveryProfile = useMemo(
+    () => resolveUserRecoveryProfile(users, team, recoveryIdentifier),
+    [users, team, recoveryIdentifier],
+  );
+
+  const regCpfDigits = regCpf.replace(/\D/g, '');
+  const regCpfStatus = useMemo(() => {
+    if (!regCpfDigits) return 'empty' as const;
+    if (regCpfDigits.length < 11) return 'incomplete' as const;
+    return validateCpf(regCpfDigits) ? ('valid' as const) : ('invalid' as const);
+  }, [regCpfDigits]);
+
+  const setupCpfDigits = setupCpf.replace(/\D/g, '');
+  const setupCpfStatus = useMemo(() => {
+    if (!setupCpfDigits) return 'empty' as const;
+    if (setupCpfDigits.length < 11) return 'incomplete' as const;
+    return validateCpf(setupCpfDigits) ? ('valid' as const) : ('invalid' as const);
+  }, [setupCpfDigits]);
+
+  const clearFeedback = () => {
     setError('');
-    setInfoNotice('');
+    setInfoMsg('');
   };
 
-  const openRecoverMode = () => {
-    resetRecoveryState();
-    setRecoverIdentifier(username.trim());
-    setMode('recover');
+  const switchMode = (nextMode: AuthScreenMode, prefillIdentifier?: string) => {
+    clearFeedback();
+    setMode(nextMode);
+    if (nextMode === 'recover') {
+      setRecoveryStep('identify');
+      setRecoveryTypedContact('');
+      setRecoveryChallengeId('');
+      setRecoveryCode('');
+      setRecoveryNewPassword('');
+      setRecoveryConfirmPassword('');
+      setRecoveryDeliveryNote('');
+      setRecoveryDispatchUnavailable(false);
+      if (prefillIdentifier !== undefined) {
+        setRecoveryIdentifier(prefillIdentifier);
+      } else if (!recoveryIdentifier && loginIdentifier.trim()) {
+        setRecoveryIdentifier(loginIdentifier.trim());
+      }
+    } else if (nextMode === 'request_revocation') {
+      setRevocationResult(null);
+      if (prefillIdentifier !== undefined) {
+        setRevocationIdentifier(prefillIdentifier);
+      } else if (!revocationIdentifier) {
+        setRevocationIdentifier(recoveryIdentifier || loginIdentifier);
+      }
+    } else if (nextMode === 'register') {
+      setRegSuccess(null);
+      if (!regCompanyId && externalCompanies[0]?.id) {
+        setRegCompanyId(externalCompanies[0].id);
+      }
+    } else if (nextMode === 'login') {
+      setForcedUser(null);
+    }
   };
 
-  const openRevocationRequestMode = (opts?: {
-    identifier?: string;
-    canalTentado?: PasswordRecoveryChannel | 'nenhum';
-  }) => {
-    setError('');
-    setInfoNotice('');
-    setSubmittedRevocation(null);
-    setRevIdentifier(opts?.identifier ?? (recoverIdentifier.trim() || username.trim()));
-    setRevCanalTentado(opts?.canalTentado ?? 'nenhum');
-    setRevMotivo('');
-    setRevContatoRetorno('');
-    setMode('request_revocation');
-  };
-
-  const returnToLogin = () => {
-    setError('');
-    setInfoNotice('');
-    setPendingPasswordChangeUser(null);
-    setForcedNewPassword('');
-    setForcedConfirmPassword('');
-    setMode('login');
-  };
-
-  const handlePrimarySubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setInfoNotice('');
-    const key = username.trim().toLowerCase();
-
+  const handleImportInitialSnapshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportInitialSnapshot) return;
+    clearFeedback();
+    setImportingSnapshot(true);
     try {
-      if (isSetup) {
-        if (!nome.trim()) {
-          setError('Informe seu nome completo.');
-          return;
-        }
-        const cleanEmail = normalizeRecoveryEmail(setupEmail);
-        const cleanPhone = normalizeBrPhoneDigits(setupPhone);
-        if (!cleanEmail && !cleanPhone) {
-          setError('Informe ao menos um e-mail ou celular para permitir recuperação de senha.');
-          return;
-        }
-        if (cleanEmail && !isValidRecoveryEmail(cleanEmail)) {
-          setError('Informe um endereço de e-mail válido.');
-          return;
-        }
-        if (cleanPhone && !isValidBrPhone(cleanPhone)) {
-          setError('Informe um celular válido com DDD (10 ou 11 dígitos).');
-          return;
-        }
-        if (password.length < 6) {
-          setError('A senha deve ter no mínimo 6 caracteres.');
-          return;
-        }
-        if (password !== confirmPassword) {
-          setError('As senhas não conferem.');
-          return;
-        }
-        const docTipo = detectDocType(documento);
-        const formattedDoc = documento.trim()
-          ? formatDocIdentifier(documento, docTipo)
-          : undefined;
-        const salt = uid() + uid();
-        const h = await hashPassword(password, salt);
-        const adminUser: LocalUser = {
-          id: uid(),
-          nome: nome.trim(),
-          docTipo: formattedDoc ? docTipo : undefined,
-          documento: formattedDoc,
-          email: cleanEmail || undefined,
-          telefone: cleanPhone ? formatBrPhoneInput(cleanPhone) : undefined,
-          user: key,
-          papel: 'auditor',
-          ativo: true,
-          mustChangePassword: false,
-          permissions: { ...DEFAULT_STAFF_PERMISSIONS.auditor },
-          salt,
-          h,
-        };
-        onCreateFirstAdmin(adminUser);
-        return;
+      const rawText = await file.text();
+      const result = await onImportInitialSnapshot(file.name, rawText);
+      if (!result.ok) {
+        setError(result.message);
+      } else {
+        setInfoMsg(result.message);
       }
+    } catch {
+      setError('Não foi possível ler o arquivo selecionado.');
+    } finally {
+      setImportingSnapshot(false);
+    }
+  };
 
-      if (Date.now() < lockUntil) {
-        setError('Muitas tentativas. Aguarde 30 segundos e tente novamente.');
-        return;
-      }
+  const handleSetupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
 
-      const found = findAuthUserByIdentifier(users, username);
+    const validation = validateFirstMasterSetupInput({
+      nome: setupNome,
+      cpf: setupCpf,
+      username: setupUsername,
+      email: setupEmail,
+      telefone: setupTelefone,
+      password,
+      confirmPassword,
+    });
+
+    if (!validation.ok) {
+      setError(validation.error);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { salt, h } = await createSaltedCredentials(password);
+      onCreateFirstAdmin({
+        id: uid(),
+        nome: validation.data.nome,
+        docTipo: 'cpf',
+        documento: validation.data.cpfFormatted,
+        user: validation.data.username,
+        email: validation.data.email,
+        telefone: validation.data.telefoneFormatted || undefined,
+        papel: 'auditor',
+        empresaId: SELF_OFFICE_CLIENT_ID,
+        ativo: true,
+        mustChangePassword: false,
+        salt,
+        h,
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+
+    const cleanIdentifier = loginIdentifier.trim();
+    if (!cleanIdentifier || !password) {
+      setError('Informe seu nome de usuário ou CPF e a senha de acesso.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const found = findAuthUserByLoginOrCpf(users, team, cleanIdentifier);
       if (!found) {
         const pendingOrBlocked = findPendingOrBlockedExternalRequestByIdentifier(
           portalRequests,
-          username,
+          cleanIdentifier,
         );
         if (pendingOrBlocked) {
-          setError(
-            pendingOrBlocked.status === 'pendente'
-              ? `Seu cadastro de usuário para a empresa ${pendingOrBlocked.empresa} ainda está aguardando aprovação e liberação pelo Auditor Master.`
-              : `Sua solicitação de acesso para a empresa ${pendingOrBlocked.empresa} foi bloqueada pelo Auditor Master.`,
-          );
+          if (pendingOrBlocked.status === 'pendente') {
+            setError(
+              `Seu cadastro${
+                pendingOrBlocked.protocolo ? ` (${pendingOrBlocked.protocolo})` : ''
+              } para "${pendingOrBlocked.empresa}" está aguardando liberação e vínculo pelo Auditor Master.`,
+            );
+          } else {
+            setError(
+              `O acesso solicitado para "${pendingOrBlocked.empresa}" está bloqueado. Procure o Auditor Master do escritório.`,
+            );
+          }
           return;
         }
-      }
-
-      if (!found || (await hashPassword(password, found.salt)) !== found.h) {
-        const nextFails = fails + 1;
-        if (nextFails >= 5) {
-          setLockUntil(Date.now() + 30000);
-          setFails(0);
-        } else {
-          setFails(nextFails);
-        }
-        setError('Usuário, código (USR), CPF/CNPJ, e-mail ou senha incorretos.');
+        setError('Usuário, CPF ou senha incorretos.');
         return;
       }
 
-      if (found.ativo === false) {
-        setError('Este usuário está inativo. Solicite a reativação ao Auditor Master.');
+      const linkedTeam = team.find(
+        (m) => m.id === found.id || m.user.toLowerCase() === found.user.toLowerCase(),
+      );
+      if (found.ativo === false || linkedTeam?.ativo === false) {
+        setError('Este usuário está desativado. Procure o Auditor Master do escritório.');
         return;
       }
 
-      setFails(0);
+      const ok = await verifySaltedCredentials(password, found.salt, found.h);
+      if (!ok) {
+        setError('Usuário, CPF ou senha incorretos.');
+        return;
+      }
 
       if (found.mustChangePassword) {
-        setPendingPasswordChangeUser(found);
+        setForcedUser(found);
         setForcedNewPassword('');
         setForcedConfirmPassword('');
         setPassword('');
         setMode('force_change_password');
+        setInfoMsg(
+          'Sua senha foi revogada pelo Auditor Master. Defina uma nova senha pessoal para continuar.',
+        );
         return;
       }
 
       onLoginSuccess(found);
-    } catch {
-      setError('Não foi possível validar a senha neste navegador.');
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleForcedPasswordChangeSubmit = async (e: FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    if (!pendingPasswordChangeUser) return;
+    clearFeedback();
+
+    const useManualCompany = regCompanyId === '__other__' || externalCompanies.length === 0;
+    const validation = validateSelfRegistrationInput({
+      nome: regNome,
+      cpf: regCpf,
+      email: regEmail,
+      telefone: regTelefone,
+      cargo: regCargo,
+      username: regUsername,
+      password: regPassword,
+      confirmPassword: regConfirmPassword,
+      empresaId: useManualCompany ? undefined : regCompanyId,
+      empresaNome: useManualCompany ? regCompanyName : undefined,
+      empresaCnpj: useManualCompany ? regCompanyCnpj : undefined,
+      papelSugerido: regRole,
+      authUsers: users,
+      team,
+      portalRequests,
+      clients,
+    });
+
+    if (!validation.ok) {
+      setError(validation.error);
+      return;
+    }
+
+    if (!onRegisterNewUserRequest) {
+      setError('O cadastro de novos usuários está temporariamente indisponível.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { salt, h } = await createSaltedCredentials(regPassword);
+      const protocol = generateExternalUserRequestProtocol(portalRequests);
+      const newRequest: PortalRequest = {
+        id: uid(),
+        protocolo: protocol,
+        tipoSolicitacao: 'usuario_externo',
+        nome: validation.data.nome,
+        doc: validation.data.cpfFormatted,
+        loginDesejado: validation.data.username,
+        cargo: validation.data.cargo,
+        email: validation.data.email,
+        tel: validation.data.telefoneFormatted,
+        empresa: validation.data.empresaNome,
+        empresaDoc: validation.data.empresaDoc || undefined,
+        cli: validation.data.empresaId,
+        empresaOrigemLinkId: validation.data.empresaId,
+        papelSugerido: validation.data.papelSugerido,
+        allowedModulesSugeridos:
+          DEFAULT_MODULES_BY_ROLE[validation.data.papelSugerido] ||
+          DEFAULT_MODULES_BY_ROLE.basico,
+        passwordSalt: salt,
+        passwordHash: h,
+        status: 'pendente',
+        criado: todayIso(),
+        perm: { ...DEFAULT_PERMISSIONS },
+      };
+
+      const outcome = onRegisterNewUserRequest(newRequest);
+      if (!outcome.ok) {
+        setError(outcome.error);
+        return;
+      }
+
+      setRegSuccess({
+        protocol: outcome.protocol,
+        username: validation.data.username,
+        cpf: validation.data.cpfFormatted,
+        companyName: validation.data.empresaNome,
+      });
+      setRegPassword('');
+      setRegConfirmPassword('');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForcedPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!forcedUser) return;
     if (forcedNewPassword.length < 6) {
-      setError('A nova senha deve ter no mínimo 6 caracteres.');
+      setError('A nova senha deve conter no mínimo 6 caracteres.');
       return;
     }
     if (forcedNewPassword !== forcedConfirmPassword) {
-      setError('As senhas não conferem.');
+      setError('A confirmação da nova senha não confere.');
       return;
     }
+    setLoading(true);
     try {
-      const salt = uid() + uid();
-      const h = await hashPassword(forcedNewPassword, salt);
-      onCompletePasswordReset(
-        pendingPasswordChangeUser.id,
-        { salt, h },
-        { source: 'forced_change' },
-      );
+      const creds = await createSaltedCredentials(forcedNewPassword);
       const updatedUser: LocalUser = {
-        ...pendingPasswordChangeUser,
-        salt,
-        h,
+        ...forcedUser,
+        salt: creds.salt,
+        h: creds.h,
         mustChangePassword: false,
       };
-      setPendingPasswordChangeUser(null);
-      setForcedNewPassword('');
-      setForcedConfirmPassword('');
+      onCompletePasswordReset(forcedUser.id, creds, { source: 'forced_change' });
+      setForcedUser(null);
       onLoginSuccess(updatedUser);
-    } catch {
-      setError('Não foi possível salvar sua nova senha neste navegador.');
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleLocateRecoveryAccount = (e: FormEvent) => {
+  const handleRecoveryIdentify = (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    setInfoNotice('');
-    setDeliveryUnavailableDetail('');
+    clearFeedback();
+    setRecoveryDispatchUnavailable(false);
 
-    const profile = resolveUserRecoveryProfile(users, team, recoverIdentifier);
+    if (!recoveryIdentifier.trim()) {
+      setError('Informe seu nome de usuário ou CPF cadastrado.');
+      return;
+    }
+
+    const profile = resolveUserRecoveryProfile(users, team, recoveryIdentifier);
     if (!profile) {
-      setResolvedProfile(null);
-      setError(
-        'Não encontramos nenhum usuário cadastrado com essa identificação. Verifique os dados ou solicite ajuda ao Auditor Master.',
-      );
+      setError('Não encontramos nenhum usuário cadastrado com este nome de usuário ou CPF.');
       return;
     }
 
     if (profile.authUser.ativo === false || profile.teamMember?.ativo === false) {
-      setResolvedProfile(null);
       setError('Este usuário está desativado. Procure o Auditor Master do escritório.');
       return;
     }
 
-    setResolvedProfile(profile);
-    if (profile.availableChannels.length > 0) {
-      setSelectedChannel(profile.availableChannels[0]);
-    }
-    setContactConfirmation('');
-  };
-
-  const handleDispatchRecoveryCode = async (e: FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setInfoNotice('');
-    setDeliveryUnavailableDetail('');
-
-    if (!resolvedProfile) return;
-    if (!matchesRegisteredRecoveryChannel(resolvedProfile, selectedChannel, contactConfirmation)) {
+    if (profile.availableChannels.length === 0) {
       setError(
-        selectedChannel === 'email'
-          ? 'O e-mail digitado não confere com o e-mail cadastrado para este usuário.'
-          : 'O celular digitado não confere com o celular cadastrado para este usuário.',
+        'Este cadastro não possui e-mail ou celular cadastrado para recuperação automática. Solicite a revogação ao Auditor Master.',
       );
       return;
     }
 
-    const destination =
-      selectedChannel === 'email' ? resolvedProfile.email : resolvedProfile.phone;
+    // Prioritize registered e-mail as primary recovery channel
+    setRecoveryChannel(
+      profile.availableChannels.includes('email') ? 'email' : profile.availableChannels[0],
+    );
+    setRecoveryTypedContact('');
+    setRecoveryStep('channel');
+  };
 
-    setDispatchLoading(true);
+  const handleRecoverySendCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    setRecoveryDispatchUnavailable(false);
+
+    if (!recoveryProfile) {
+      setRecoveryStep('identify');
+      return;
+    }
+
+    if (!matchesRegisteredRecoveryChannel(recoveryProfile, recoveryChannel, recoveryTypedContact)) {
+      setError(
+        recoveryChannel === 'email'
+          ? 'O e-mail informado não corresponde ao e-mail cadastrado nesta conta.'
+          : 'O celular informado não corresponde ao número cadastrado nesta conta.',
+      );
+      return;
+    }
+
+    setLoading(true);
     try {
       const response = await fetch('/api/auth/recovery/dispatch', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          channel: selectedChannel,
-          userId: resolvedProfile.authUser.id,
-          userName: resolvedProfile.teamMember?.nome || resolvedProfile.authUser.nome,
-          officeName,
-          destination,
+          userId: recoveryProfile.authUser.id,
+          userName: recoveryProfile.teamMember?.nome || recoveryProfile.authUser.nome,
+          channel: recoveryChannel,
+          destination:
+            recoveryChannel === 'email' ? recoveryProfile.email : recoveryProfile.phone,
+          officeName: officeName || 'APEX Inteligência Empresarial',
         }),
       });
       const data = (await response.json().catch(() => ({}))) as {
         ok?: boolean;
-        delivered?: boolean;
-        detail?: string;
+        challengeId?: string;
+        maskedDestination?: string;
+        message?: string;
         error?: string;
-        challengeToken?: string;
+        requiresMasterRevocation?: boolean;
       };
 
-      if (!response.ok || !data.ok) {
-        setError(data.error || 'Não foi possível enviar o código de recuperação.');
-        return;
-      }
-
-      if (data.delivered && data.challengeToken) {
-        setChallengeToken(data.challengeToken);
-        setInfoNotice(
-          data.detail ||
-            (selectedChannel === 'email'
-              ? 'Código enviado para o e-mail cadastrado.'
-              : 'Código enviado para o celular/WhatsApp cadastrado.'),
+      if (!response.ok || !data.ok || !data.challengeId) {
+        if (data.requiresMasterRevocation) {
+          setRecoveryDispatchUnavailable(true);
+        }
+        setError(
+          data.error ||
+            'Não foi possível enviar o código pelo canal selecionado. Solicite a revogação de senha ao Auditor Master.',
         );
-        setRecoverStep('verify_code');
         return;
       }
 
-      setDeliveryUnavailableDetail(
-        data.detail ||
-          'O envio automático não está disponível neste ambiente. Solicite a revogação diretamente ao Auditor Master.',
+      setRecoveryChallengeId(data.challengeId);
+      setRecoveryDeliveryNote(
+        data.message ||
+          `Código enviado para ${
+            data.maskedDestination ||
+            (recoveryChannel === 'email'
+              ? recoveryProfile.maskedEmail
+              : recoveryProfile.maskedPhone)
+          }.`,
       );
+      setRecoveryCode('');
+      setRecoveryNewPassword('');
+      setRecoveryConfirmPassword('');
+      setRecoveryStep('verify');
     } catch {
-      setDeliveryUnavailableDetail(
-        'Não foi possível conectar ao servidor de envio. Caso não consiga recuperar agora, solicite a revogação ao Auditor Master.',
+      setRecoveryDispatchUnavailable(true);
+      setError(
+        'Não foi possível conectar ao serviço de envio de código. Caso necessário, solicite a revogação de senha ao Auditor Master.',
       );
     } finally {
-      setDispatchLoading(false);
+      setLoading(false);
     }
   };
 
-  const handleVerifyAndResetPassword = async (e: FormEvent) => {
+  const handleRecoveryVerifyAndReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    setInfoNotice('');
+    clearFeedback();
 
-    if (!resolvedProfile || !challengeToken) {
-      setError('Sessão de recuperação expirada. Solicite um novo código.');
+    if (!recoveryProfile || !recoveryChallengeId) {
+      setRecoveryStep('identify');
       return;
     }
+
     const cleanCode = recoveryCode.replace(/\D/g, '');
     if (cleanCode.length !== 6) {
-      setError('Digite o código de 6 dígitos recebido.');
+      setError('Informe o código de 6 dígitos enviado para o seu canal cadastrado.');
       return;
     }
     if (recoveryNewPassword.length < 6) {
-      setError('A nova senha deve ter no mínimo 6 caracteres.');
+      setError('A nova senha deve conter no mínimo 6 caracteres.');
       return;
     }
     if (recoveryNewPassword !== recoveryConfirmPassword) {
-      setError('A confirmação de senha não confere.');
+      setError('A confirmação da nova senha não confere.');
       return;
     }
 
-    const destination =
-      selectedChannel === 'email' ? resolvedProfile.email : resolvedProfile.phone;
-
-    setVerifyLoading(true);
+    setLoading(true);
     try {
       const response = await fetch('/api/auth/recovery/verify', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          channel: selectedChannel,
-          userId: resolvedProfile.authUser.id,
-          destination,
-          challengeToken,
+          challengeId: recoveryChallengeId,
+          userId: recoveryProfile.authUser.id,
           code: cleanCode,
         }),
       });
       const data = (await response.json().catch(() => ({}))) as {
         ok?: boolean;
-        verified?: boolean;
         error?: string;
       };
-      if (!response.ok || !data.ok || !data.verified) {
+
+      if (!response.ok || !data.ok) {
         setError(data.error || 'Código inválido ou expirado.');
         return;
       }
 
-      const salt = uid() + uid();
-      const h = await hashPassword(recoveryNewPassword, salt);
-      onCompletePasswordReset(
-        resolvedProfile.authUser.id,
-        { salt, h },
-        { source: 'recovery_channel', channel: selectedChannel },
-      );
-      setRecoverStep('done');
-      setUsername(resolvedProfile.authUser.user);
+      const creds = await createSaltedCredentials(recoveryNewPassword);
+      onCompletePasswordReset(recoveryProfile.authUser.id, creds, {
+        source: 'recovery_channel',
+        channel: recoveryChannel,
+      });
+      setLoginIdentifier(recoveryProfile.authUser.user);
       setPassword('');
+      setRecoveryStep('done');
     } catch {
       setError('Falha ao validar o código de recuperação. Tente novamente.');
     } finally {
-      setVerifyLoading(false);
+      setLoading(false);
     }
   };
 
-  const handleSubmitRevocationRequest = (e: FormEvent) => {
+  const handleRevocationSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    const result = onRequestPasswordRevocation({
-      identifier: revIdentifier,
-      motivo: revMotivo,
-      contatoRetorno: revContatoRetorno,
-      canalTentado: revCanalTentado,
+    clearFeedback();
+    const outcome = onRequestPasswordRevocation({
+      identifier: revocationIdentifier,
+      motivo: revocationMotivo,
+      contatoRetorno: revocationContact,
+      canalTentado: recoveryProfile ? recoveryChannel : 'nenhum',
     });
-    if (!result.ok || !result.request) {
-      setError(result.error || 'Não foi possível registrar a solicitação de revogação.');
+    if (!outcome.ok) {
+      setError(outcome.error || 'Não foi possível registrar a solicitação.');
       return;
     }
-    setSubmittedRevocation({
-      request: result.request,
-      reusedExisting: Boolean(result.reusedExisting),
+    setRevocationResult({
+      protocol: outcome.request?.protocolo || outcome.protocol || 'REV',
+      reusedExisting: outcome.reusedExisting,
     });
   };
 
+  const activeHeading = useMemo(() => {
+    if (isSetup) {
+      return {
+        title: 'Configurar Auditor Master',
+        subtitle:
+          'Crie a conta principal do escritório com nome de usuário e CPF válido.',
+      };
+    }
+    if (mode === 'force_change_password') {
+      return {
+        title: 'Definir nova senha',
+        subtitle: 'Sua senha foi revogada pelo Auditor Master. Cadastre uma nova senha pessoal.',
+      };
+    }
+    if (mode === 'register') {
+      return {
+        title: 'Cadastrar novo acesso',
+        subtitle:
+          'Preencha seus dados com CPF válido e nome de usuário único para liberação.',
+      };
+    }
+    if (mode === 'recover') {
+      return {
+        title: 'Recuperar senha',
+        subtitle:
+          'Valide sua identidade por nome de usuário ou CPF para redefinir por e-mail cadastrado.',
+      };
+    }
+    if (mode === 'request_revocation') {
+      return {
+        title: 'Solicitar revogação ao Master',
+        subtitle:
+          'Somente o Auditor Master pode revogar senhas quando não for possível recuperar por e-mail.',
+      };
+    }
+    return {
+      title: 'Entrar no sistema',
+      subtitle: 'Acesse com seu nome de usuário ou CPF e senha individual.',
+    };
+  }, [isSetup, mode]);
+
+  const showPrimaryTabs = !isSetup && mode !== 'force_change_password';
+  const activeTabKey: 'login' | 'register' | 'recover' =
+    mode === 'register'
+      ? 'register'
+      : mode === 'recover' || mode === 'request_revocation'
+        ? 'recover'
+        : 'login';
+
   return (
-    <div className="min-h-screen flex items-center justify-center px-4 py-10 apex-login-gradient">
-      <div className="w-full max-w-[460px]">
-        <div className="mb-5 space-y-2.5">
-          <BrandLogo framed brand={brand} />
-          <p className="text-center text-xs font-medium text-slate-600 dark:text-slate-300">
-            Confiança, segurança, credibilidade e organização para a gestão empresarial.
-          </p>
-        </div>
-
-        {/* MODE 1: FIRST SETUP OR STANDARD LOGIN */}
-        {(isSetup || mode === 'login') && (
-          <form
-            onSubmit={handlePrimarySubmit}
-            data-testid={isSetup ? 'first-setup-form' : 'login-form'}
-            className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-[#111A2E]/95 backdrop-blur-md p-6 shadow-[0_20px_44px_-22px_rgba(15,23,42,0.22)] dark:shadow-[0_24px_48px_-20px_rgba(2,6,23,0.75)]"
-          >
-            <div className="mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <h1 className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
-                {isSetup ? 'Primeiro acesso administrativo' : 'Entrar no sistema'}
-              </h1>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {isSetup
-                  ? 'Cadastre o Auditor Master principal. Após este primeiro cadastro, o acesso será exclusivo por login e senha.'
-                  : 'Informe seu login e senha cadastrados para acessar o sistema.'}
-              </p>
-            </div>
-
-            {isSetup && (
-              <>
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-                  Seu nome completo *
-                  <input
-                    type="text"
-                    required
-                    data-testid="setup-name-input"
-                    value={nome}
-                    onChange={(e) => setNome(e.target.value)}
-                    placeholder="Ex.: Adenilson Luna"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                <div className="mb-3">
-                  <TypedDocumentInput
-                    label="CPF / CNPJ / Documento"
-                    docType={docType}
-                    onDocTypeChange={setDocType}
-                    allowedTypes={['cpf', 'cnpj', 'outro']}
-                    value={documento}
-                    onChange={setDocumento}
-                    inputBgClass="bg-slate-50 dark:bg-slate-900/70"
-                  />
+    <div className="min-h-screen apex-login-gradient text-slate-900 dark:text-slate-100 flex flex-col justify-center">
+      <div className="w-full max-w-6xl mx-auto px-4 py-6 sm:px-6 sm:py-10 lg:px-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+          {/* Left Executive Institutional Column (Desktop) */}
+          <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between space-y-8 pr-2">
+            <div className="space-y-6">
+              <div className="flex items-center gap-3.5">
+                <BrandLogo brand={brand} className="h-12 w-12 shrink-0" showText={false} />
+                <div className="min-w-0">
+                  <div className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
+                    {officeName || 'APEX Gestão Contábil Inteligente'}
+                  </div>
+                  <div className="text-xs font-medium text-teal-700 dark:text-teal-400 mt-0.5">
+                    Plataforma Contábil, Fiscal e Financeira
+                  </div>
                 </div>
+              </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                    E-mail (recuperação) *
-                    <input
-                      type="email"
-                      required={!setupPhone.trim()}
-                      data-testid="setup-email-input"
-                      value={setupEmail}
-                      onChange={(e) => setSetupEmail(e.target.value)}
-                      placeholder="contato@empresa.com.br"
-                      className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                    />
-                  </label>
+              <div className="space-y-3">
+                <h1 className="font-display text-3xl xl:text-[34px] font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.16]">
+                  Acesso seguro para escritório e empresas clientes.
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Identifique-se com seu <strong className="text-slate-800 dark:text-slate-200 font-semibold">nome de usuário</strong> ou <strong className="text-slate-800 dark:text-slate-200 font-semibold">CPF</strong>. O sistema direciona automaticamente cada perfil para o ambiente autorizado.
+                </p>
+              </div>
+            </div>
 
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                    Celular / WhatsApp
-                    <input
-                      type="tel"
-                      data-testid="setup-phone-input"
-                      value={setupPhone}
-                      onChange={(e) => setSetupPhone(formatBrPhoneInput(e.target.value))}
-                      placeholder="(68) 99999-0000"
-                      className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                    />
-                  </label>
+            <div className="border-t border-slate-200/90 dark:border-slate-800 pt-6 space-y-4">
+              <div className="flex items-start gap-3">
+                <UserCheck className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Login por usuário ou CPF
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Detecção automática com ou sem pontuação, compatível com todos os cadastros ativos.
+                  </p>
                 </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-1.5 mb-3">
-                  Dica: o e-mail e o celular cadastrados serão usados caso precise recuperar sua senha.
-                </p>
-              </>
-            )}
-
-            <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-              {isSetup ? 'Usuário (login) *' : 'Login, Código (USR), CPF, CNPJ, E-mail ou Celular *'}
-              <input
-                type="text"
-                required
-                data-testid="login-username-input"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder={isSetup ? 'Ex.: admin ou seu CPF' : 'Digite seu login ou e-mail'}
-                className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-              />
-            </label>
-
-            <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-              Senha *
-              <input
-                type="password"
-                required
-                data-testid="login-password-input"
-                minLength={6}
-                autoComplete={isSetup ? 'new-password' : 'current-password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Mínimo 6 caracteres"
-                className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-              />
-            </label>
-
-            {isSetup && (
-              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-                Confirmar senha *
-                <input
-                  type="password"
-                  required
-                  data-testid="setup-confirm-password-input"
-                  minLength={6}
-                  autoComplete="new-password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Repita a senha"
-                  className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                />
-              </label>
-            )}
-
-            {error && (
-              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mb-3" role="alert">
-                {error}
-              </p>
-            )}
-
-            {infoNotice && (
-              <p
-                className="text-xs font-semibold text-teal-700 dark:text-teal-300 mb-3"
-                role="status"
-              >
-                {infoNotice}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              data-testid={isSetup ? 'setup-submit-btn' : 'login-submit-btn'}
-              className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
-            >
-              {isSetup ? 'Cadastrar Auditor Master e entrar' : 'Entrar'}
-            </button>
-
-            {isSetup && onImportInitialSnapshot && (
-              <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-center space-y-2">
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Migrando seus dados preenchidos para a Vercel? Importe o pacote completo antes de criar um novo acesso:
-                </p>
-                <button
-                  type="button"
-                  data-testid="setup-import-base-btn"
-                  disabled={importingSnapshot}
-                  onClick={() => setupImportInputRef.current?.click()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-teal-600/35 bg-teal-50 dark:bg-teal-950/30 px-3.5 py-2 text-xs font-extrabold text-teal-800 dark:text-teal-200 hover:brightness-95 transition cursor-pointer disabled:opacity-50"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>
-                    {importingSnapshot
-                      ? 'Importando base completa...'
-                      : 'Importar base completa (.json)'}
-                  </span>
-                </button>
-                <input
-                  ref={setupImportInputRef}
-                  type="file"
-                  accept="application/json,.json"
-                  className="hidden"
-                  onChange={async (e: ChangeEvent<HTMLInputElement>) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = '';
-                    if (!file) return;
-                    setError('');
-                    setInfoNotice('');
-                    setImportingSnapshot(true);
-                    try {
-                      const rawText = await file.text();
-                      const res = await onImportInitialSnapshot(file.name, rawText);
-                      if (res.ok) {
-                        setInfoNotice(res.message);
-                      } else {
-                        setError(res.message);
-                      }
-                    } catch {
-                      setError('Não foi possível ler o arquivo de base selecionado.');
-                    } finally {
-                      setImportingSnapshot(false);
-                    }
-                  }}
-                />
               </div>
-            )}
 
-            {!isSetup && (
-              <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-center">
-                <button
-                  type="button"
-                  data-testid="open-recover-password-btn"
-                  onClick={openRecoverMode}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  <span>Recuperar senha</span>
-                </button>
+              <div className="flex items-start gap-3">
+                <Building2 className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Permissões e vínculo empresarial
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Auditor Master, equipe interna e Área do Cliente operam com isolamento rigoroso por empresa.
+                  </p>
+                </div>
               </div>
-            )}
-          </form>
-        )}
 
-        {/* MODE 2: FORCED PASSWORD CHANGE AFTER AUDITOR MASTER REVOCATION */}
-        {!isSetup && mode === 'force_change_password' && pendingPasswordChangeUser && (
-          <form
-            onSubmit={handleForcedPasswordChangeSubmit}
-            data-testid="force-password-change-form"
-            className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-[#111A2E]/95 backdrop-blur-md p-6 shadow-[0_20px_44px_-22px_rgba(15,23,42,0.22)]"
-          >
-            <div className="mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-teal-700 dark:text-teal-300 mb-1">
-                <ShieldCheck className="h-4 w-4" />
-                <span>Senha revogada pelo Auditor Master</span>
+              <div className="flex items-start gap-3">
+                <ShieldCheck className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Senhas criptografadas e recuperação segura
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Redefinição por e-mail cadastrado e governança exclusiva do Auditor Master para revogações.
+                  </p>
+                </div>
               </div>
-              <h1 className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
-                Defina sua nova senha pessoal
-              </h1>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Olá, <strong>{pendingPasswordChangeUser.nome}</strong>. Sua senha temporária foi
-                validada — crie uma nova senha pessoal para continuar.
-              </p>
             </div>
+          </aside>
 
-            <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-              Nova senha *
-              <input
-                type="password"
-                required
-                minLength={6}
-                autoComplete="new-password"
-                data-testid="forced-new-password-input"
-                value={forcedNewPassword}
-                onChange={(e) => setForcedNewPassword(e.target.value)}
-                placeholder="Mínimo 6 caracteres"
-                className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
+          {/* Right Auth Surface */}
+          <main className="lg:col-span-7 w-full max-w-xl mx-auto lg:max-w-none">
+            <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#111A2E] shadow-xl shadow-slate-900/5 dark:shadow-black/35 overflow-hidden">
+              <div
+                className="h-[3px] w-full bg-gradient-to-r from-teal-600 via-teal-500 to-sky-500"
+                aria-hidden="true"
               />
-            </label>
 
-            <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-3">
-              Confirmar nova senha *
-              <input
-                type="password"
-                required
-                minLength={6}
-                autoComplete="new-password"
-                data-testid="forced-confirm-password-input"
-                value={forcedConfirmPassword}
-                onChange={(e) => setForcedConfirmPassword(e.target.value)}
-                placeholder="Repita a nova senha"
-                className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-              />
-            </label>
+              <div className="p-5 sm:p-8">
+                {/* Mobile brand header */}
+                <div className="flex items-center justify-between gap-3 mb-5 lg:mb-6">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="lg:hidden shrink-0">
+                      <BrandLogo brand={brand} className="h-10 w-10" showText={false} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="lg:hidden text-[11px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-400 truncate">
+                        {officeName || 'APEX Gestão Contábil'}
+                      </div>
+                      <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
+                        {activeHeading.title}
+                      </h2>
+                      <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 mt-1">
+                        {activeHeading.subtitle}
+                      </p>
+                    </div>
+                  </div>
 
-            {error && (
-              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mb-3" role="alert">
-                {error}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              data-testid="forced-password-submit-btn"
-              className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
-            >
-              Salvar nova senha e entrar
-            </button>
-
-            <button
-              type="button"
-              onClick={returnToLogin}
-              className="mt-3 w-full text-center text-xs font-bold text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
-            >
-              Voltar para o login
-            </button>
-          </form>
-        )}
-
-        {/* MODE 3: RECOVER PASSWORD VIA REGISTERED EMAIL OR PHONE */}
-        {!isSetup && mode === 'recover' && (
-          <div
-            data-testid="recover-password-panel"
-            className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-[#111A2E]/95 backdrop-blur-md p-6 shadow-[0_20px_44px_-22px_rgba(15,23,42,0.22)]"
-          >
-            <div className="mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={returnToLogin}
-                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-2 cursor-pointer"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Voltar para o login</span>
-              </button>
-              <h1 className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
-                Recuperar senha
-              </h1>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Receba um código de verificação no e-mail ou celular cadastrado em seu usuário.
-              </p>
-            </div>
-
-            {recoverStep === 'identify' && (
-              <div className="space-y-4">
-                <form onSubmit={handleLocateRecoveryAccount} className="space-y-3">
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                    Informe seu login, código (USR), CPF, CNPJ, e-mail ou celular *
-                    <input
-                      type="text"
-                      required
-                      data-testid="recover-identifier-input"
-                      value={recoverIdentifier}
-                      onChange={(e) => {
-                        setRecoverIdentifier(e.target.value);
-                        setResolvedProfile(null);
-                        setDeliveryUnavailableDetail('');
-                        setError('');
-                      }}
-                      placeholder="Ex.: ana.silva, USR-0001 ou seu e-mail"
-                      className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                    />
-                  </label>
-
-                  {!resolvedProfile && (
+                  {onCycleTheme && (
                     <button
-                      type="submit"
-                      data-testid="recover-find-account-btn"
-                      className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
+                      type="button"
+                      onClick={onCycleTheme}
+                      title={`Tema atual: ${
+                        themeMode === 'dark' ? 'Escuro' : themeMode === 'light' ? 'Claro' : 'Automático'
+                      }`}
+                      aria-label="Alternar tema claro e escuro"
+                      className="shrink-0 h-10 w-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer"
                     >
-                      Localizar cadastro
+                      {themeMode === 'dark' ? (
+                        <Moon className="h-4 w-4 text-teal-400" />
+                      ) : themeMode === 'light' ? (
+                        <Sun className="h-4 w-4 text-amber-500" />
+                      ) : (
+                        <SunMoon className="h-4 w-4 text-teal-600 dark:text-teal-300" />
+                      )}
                     </button>
                   )}
-                </form>
+                </div>
 
-                {resolvedProfile && (
-                  <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900/50 p-3.5">
-                    <div className="text-xs">
-                      <div className="font-bold text-slate-900 dark:text-white">
-                        Conta localizada: {resolvedProfile.teamMember?.nome || resolvedProfile.authUser.nome}
+                {/* 3-Option Segmented Navigation: ENTRAR | CADASTRAR | ESQUECI MINHA SENHA */}
+                {showPrimaryTabs && (
+                  <div
+                    role="tablist"
+                    aria-label="Opções de acesso ao sistema"
+                    className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200/80 dark:border-slate-800 mb-6"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTabKey === 'login'}
+                      data-testid="auth-tab-login"
+                      onClick={() => switchMode('login')}
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                        activeTabKey === 'login'
+                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>Entrar</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTabKey === 'register'}
+                      data-testid="auth-tab-register"
+                      onClick={() => switchMode('register')}
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                        activeTabKey === 'register'
+                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <UserPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>Cadastrar</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTabKey === 'recover'}
+                      data-testid="auth-tab-recover"
+                      onClick={() => switchMode('recover')}
+                      className={`min-h-[42px] rounded-lg px-2 py-2 text-xs sm:text-[13px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-teal-500/40 ${
+                        activeTabKey === 'recover'
+                          ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs border border-slate-200/70 dark:border-slate-700'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="sm:hidden">Recuperar</span>
+                      <span className="hidden sm:inline whitespace-nowrap">Esqueci a senha</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Global Feedback Banners */}
+                {error && (
+                  <div
+                    role="alert"
+                    data-testid="auth-error-banner"
+                    className="mb-5 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-3 text-xs sm:text-[13px] font-medium text-rose-800 dark:text-rose-200 flex items-start gap-2.5"
+                  >
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                {infoMsg && (
+                  <div
+                    role="status"
+                    data-testid="auth-info-banner"
+                    className="mb-5 rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50 dark:bg-teal-950/40 px-3.5 py-3 text-xs sm:text-[13px] font-medium text-teal-900 dark:text-teal-200 flex items-start gap-2.5"
+                  >
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-teal-600 dark:text-teal-400" />
+                    <span>{infoMsg}</span>
+                  </div>
+                )}
+
+                {/* ==================== FIRST-TIME SETUP (AUDITOR MASTER) ==================== */}
+                {isSetup && (
+                  <form onSubmit={handleSetupSubmit} className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div className="sm:col-span-2">
+                        <label htmlFor="setup-nome" className={LABEL_CLASS}>
+                          Nome completo do Auditor Master *
+                        </label>
+                        <input
+                          id="setup-nome"
+                          data-testid="setup-name-input"
+                          type="text"
+                          value={setupNome}
+                          onChange={(e) => setSetupNome(e.target.value)}
+                          placeholder="Ex.: Mário Silva"
+                          className={INPUT_CLASS}
+                          autoComplete="name"
+                          required
+                        />
                       </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Login: <span className="font-mono">{resolvedProfile.authUser.user}</span>
+
+                      <div>
+                        <label htmlFor="setup-cpf" className={LABEL_CLASS}>
+                          CPF *
+                        </label>
+                        <input
+                          id="setup-cpf"
+                          data-testid="setup-cpf-input"
+                          type="text"
+                          inputMode="numeric"
+                          value={setupCpf}
+                          onChange={(e) => setSetupCpf(formatCpf(e.target.value))}
+                          placeholder="000.000.000-00"
+                          className={`${INPUT_CLASS} font-mono tabular-nums`}
+                          maxLength={14}
+                          required
+                        />
+                        {setupCpfStatus === 'valid' && (
+                          <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1">
+                            CPF válido — poderá ser usado no login
+                          </p>
+                        )}
+                        {setupCpfStatus === 'invalid' && (
+                          <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1">
+                            CPF inválido — verifique os dígitos
+                          </p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="setup-username" className={LABEL_CLASS}>
+                          Nome de usuário *
+                        </label>
+                        <input
+                          id="setup-username"
+                          data-testid="setup-username-input"
+                          type="text"
+                          value={setupUsername}
+                          onChange={(e) =>
+                            setSetupUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                          }
+                          placeholder="Ex.: mario"
+                          className={INPUT_CLASS}
+                          autoComplete="username"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="setup-email" className={LABEL_CLASS}>
+                          E-mail para recuperação *
+                        </label>
+                        <input
+                          id="setup-email"
+                          data-testid="setup-email-input"
+                          type="email"
+                          value={setupEmail}
+                          onChange={(e) => setSetupEmail(e.target.value)}
+                          placeholder="contato@empresa.com.br"
+                          className={INPUT_CLASS}
+                          autoComplete="email"
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="setup-phone" className={LABEL_CLASS}>
+                          Celular / WhatsApp (opcional)
+                        </label>
+                        <input
+                          id="setup-phone"
+                          data-testid="setup-phone-input"
+                          type="tel"
+                          value={setupTelefone}
+                          onChange={(e) => setSetupTelefone(formatBrPhoneInput(e.target.value))}
+                          placeholder="(11) 99999-0000"
+                          className={`${INPUT_CLASS} font-mono tabular-nums`}
+                          autoComplete="tel"
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="setup-password" className={LABEL_CLASS}>
+                          Senha de acesso *
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="setup-password"
+                            data-testid="setup-password-input"
+                            type={showPassword ? 'text' : 'password'}
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Mínimo 6 caracteres"
+                            className={`${INPUT_CLASS} pr-10`}
+                            autoComplete="new-password"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="setup-confirm" className={LABEL_CLASS}>
+                          Confirmar senha *
+                        </label>
+                        <input
+                          id="setup-confirm"
+                          data-testid="setup-confirm-password-input"
+                          type={showPassword ? 'text' : 'password'}
+                          value={confirmPassword}
+                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          placeholder="Repita a senha"
+                          className={INPUT_CLASS}
+                          autoComplete="new-password"
+                          required
+                        />
                       </div>
                     </div>
 
-                    {resolvedProfile.availableChannels.length > 0 ? (
-                      <form onSubmit={handleDispatchRecoveryCode} className="space-y-3">
-                        <div className="space-y-1.5">
-                          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                            Escolha onde receber o código
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      data-testid="setup-submit-btn"
+                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                    >
+                      {loading ? 'Configurando acesso...' : 'Criar Auditor Master e entrar'}
+                    </button>
+
+                    {onImportInitialSnapshot && (
+                      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                        <div className="text-xs text-slate-600 dark:text-slate-400">
+                          Já possui backup completo do escritório (.json)?
+                        </div>
+                        <button
+                          type="button"
+                          disabled={importingSnapshot}
+                          onClick={() => snapshotInputRef.current?.click()}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-3.5 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          {importingSnapshot ? 'Importando...' : 'Importar base (.json)'}
+                        </button>
+                        <input
+                          ref={snapshotInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={handleImportInitialSnapshotFile}
+                        />
+                      </div>
+                    )}
+                  </form>
+                )}
+
+                {/* ==================== TAB 1: ENTRAR (USERNAME OR CPF) ==================== */}
+                {!isSetup && mode === 'login' && (
+                  <form onSubmit={handleLoginSubmit} className="space-y-4">
+                    <div>
+                      <label htmlFor="login-identifier" className={LABEL_CLASS}>
+                        Nome de usuário ou CPF
+                      </label>
+                      <input
+                        id="login-identifier"
+                        data-testid="login-identifier-input"
+                        type="text"
+                        value={loginIdentifier}
+                        onChange={(e) => setLoginIdentifier(e.target.value)}
+                        placeholder="Ex.: mario ou 000.000.000-00"
+                        className={INPUT_CLASS}
+                        autoComplete="username"
+                        autoFocus
+                        required
+                      />
+                      {loginDetection.kind !== 'empty' && (
+                        <p
+                          data-testid="login-identifier-hint"
+                          className={`text-[11px] font-medium mt-1.5 ${
+                            loginDetection.kind === 'cpf'
+                              ? 'text-teal-700 dark:text-teal-400 font-mono tabular-nums'
+                              : loginDetection.kind === 'cpf_incomplete'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {loginDetection.hint}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label
+                          htmlFor="login-password"
+                          className="text-xs font-semibold text-slate-700 dark:text-slate-300"
+                        >
+                          Senha
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => switchMode('recover', loginIdentifier)}
+                          className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          Esqueci minha senha
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <input
+                          id="login-password"
+                          data-testid="login-password-input"
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Digite sua senha"
+                          className={`${INPUT_CLASS} pr-10`}
+                          autoComplete="current-password"
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {showPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      data-testid="login-submit-btn"
+                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                    >
+                      {loading ? 'Validando credenciais...' : 'Entrar no sistema'}
+                    </button>
+
+                    <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span>Ainda não possui acesso?</span>
+                      <button
+                        type="button"
+                        onClick={() => switchMode('register')}
+                        className="font-bold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                      >
+                        Criar cadastro de usuário
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* ==================== TAB 2: CADASTRAR ==================== */}
+                {!isSetup && mode === 'register' && (
+                  <>
+                    {regSuccess ? (
+                      <div data-testid="register-success-panel" className="space-y-4">
+                        <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 space-y-2.5">
+                          <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-sm">
+                            <CheckCircle2 className="h-5 w-5 shrink-0" />
+                            <span>Cadastro enviado para aprovação</span>
                           </div>
-                          <div className="grid grid-cols-1 gap-2">
-                            {resolvedProfile.availableChannels.includes('email') && (
+                          <p className="text-xs text-emerald-900/90 dark:text-emerald-200/90 leading-relaxed">
+                            Seu protocolo é{' '}
+                            <strong className="font-mono tabular-nums">{regSuccess.protocol}</strong>. O{' '}
+                            <strong>Auditor Master</strong> validará seu vínculo com{' '}
+                            <strong>{regSuccess.companyName}</strong> e liberará as permissões do seu perfil.
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-emerald-200/80 dark:border-emerald-800/60 text-xs">
+                            <div>
+                              <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
+                                Nome de usuário
+                              </span>
+                              <strong className="text-emerald-950 dark:text-emerald-100">
+                                {regSuccess.username}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
+                                CPF vinculado
+                              </span>
+                              <strong className="font-mono tabular-nums text-emerald-950 dark:text-emerald-100">
+                                {regSuccess.cpf}
+                              </strong>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/85 pt-1">
+                            Assim que liberado, você poderá entrar utilizando seu nome de usuário ou CPF e a senha cadastrada.
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid="register-back-to-login-btn"
+                          onClick={() => {
+                            setLoginIdentifier(regSuccess.username);
+                            switchMode('login');
+                          }}
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                        >
+                          Voltar para Entrar
+                        </button>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div className="sm:col-span-2">
+                            <label htmlFor="reg-nome" className={LABEL_CLASS}>
+                              Nome completo *
+                            </label>
+                            <input
+                              id="reg-nome"
+                              data-testid="register-name-input"
+                              type="text"
+                              value={regNome}
+                              onChange={(e) => setRegNome(e.target.value)}
+                              placeholder="Ex.: Juliana Souza"
+                              className={INPUT_CLASS}
+                              autoComplete="name"
+                              required
+                            />
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-cpf" className={LABEL_CLASS}>
+                              CPF *
+                            </label>
+                            <input
+                              id="reg-cpf"
+                              data-testid="register-cpf-input"
+                              type="text"
+                              inputMode="numeric"
+                              value={regCpf}
+                              onChange={(e) => setRegCpf(formatCpf(e.target.value))}
+                              placeholder="000.000.000-00"
+                              className={`${INPUT_CLASS} font-mono tabular-nums`}
+                              maxLength={14}
+                              required
+                            />
+                            {regCpfStatus === 'valid' && (
+                              <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1">
+                                CPF válido
+                              </p>
+                            )}
+                            {regCpfStatus === 'invalid' && (
+                              <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1">
+                                CPF inválido
+                              </p>
+                            )}
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-username" className={LABEL_CLASS}>
+                              Nome de usuário desejado *
+                            </label>
+                            <input
+                              id="reg-username"
+                              data-testid="register-username-input"
+                              type="text"
+                              value={regUsername}
+                              onChange={(e) =>
+                                setRegUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                              }
+                              placeholder="Ex.: juliana.souza"
+                              className={INPUT_CLASS}
+                              autoComplete="username"
+                              required
+                            />
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-email" className={LABEL_CLASS}>
+                              E-mail *
+                            </label>
+                            <input
+                              id="reg-email"
+                              data-testid="register-email-input"
+                              type="email"
+                              value={regEmail}
+                              onChange={(e) => setRegEmail(e.target.value)}
+                              placeholder="usuario@empresa.com.br"
+                              className={INPUT_CLASS}
+                              autoComplete="email"
+                              required
+                            />
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-phone" className={LABEL_CLASS}>
+                              Celular / WhatsApp
+                            </label>
+                            <input
+                              id="reg-phone"
+                              data-testid="register-phone-input"
+                              type="tel"
+                              value={regTelefone}
+                              onChange={(e) => setRegTelefone(formatBrPhoneInput(e.target.value))}
+                              placeholder="(11) 99999-0000"
+                              className={`${INPUT_CLASS} font-mono tabular-nums`}
+                              autoComplete="tel"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label htmlFor="reg-company" className={LABEL_CLASS}>
+                              Empresa vinculada *
+                            </label>
+                            {externalCompanies.length > 0 ? (
+                              <select
+                                id="reg-company"
+                                data-testid="register-company-select"
+                                value={regCompanyId}
+                                onChange={(e) => setRegCompanyId(e.target.value)}
+                                className={INPUT_CLASS}
+                              >
+                                {externalCompanies.map((company) => (
+                                  <option key={company.id} value={company.id}>
+                                    {company.nome}
+                                    {company.doc ? ` — ${company.doc}` : ''}
+                                  </option>
+                                ))}
+                                <option value="__other__">
+                                  Outra empresa (informar nome e CNPJ)
+                                </option>
+                              </select>
+                            ) : (
+                              <input
+                                id="reg-company"
+                                data-testid="register-company-name-input"
+                                type="text"
+                                value={regCompanyName}
+                                onChange={(e) => setRegCompanyName(e.target.value)}
+                                placeholder="Razão social ou nome da empresa"
+                                className={INPUT_CLASS}
+                                required
+                              />
+                            )}
+                          </div>
+
+                          {externalCompanies.length > 0 && regCompanyId === '__other__' && (
+                            <>
+                              <div>
+                                <label htmlFor="reg-company-name" className={LABEL_CLASS}>
+                                  Nome da empresa *
+                                </label>
+                                <input
+                                  id="reg-company-name"
+                                  data-testid="register-company-name-input"
+                                  type="text"
+                                  value={regCompanyName}
+                                  onChange={(e) => setRegCompanyName(e.target.value)}
+                                  placeholder="Razão social da empresa"
+                                  className={INPUT_CLASS}
+                                  required
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="reg-company-cnpj" className={LABEL_CLASS}>
+                                  CNPJ da empresa (opcional)
+                                </label>
+                                <input
+                                  id="reg-company-cnpj"
+                                  data-testid="register-company-cnpj-input"
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={regCompanyCnpj}
+                                  onChange={(e) => setRegCompanyCnpj(formatCnpj(e.target.value))}
+                                  placeholder="00.000.000/0000-00"
+                                  className={`${INPUT_CLASS} font-mono tabular-nums`}
+                                  maxLength={18}
+                                />
+                              </div>
+                            </>
+                          )}
+
+                          <div>
+                            <label htmlFor="reg-cargo" className={LABEL_CLASS}>
+                              Cargo / Função
+                            </label>
+                            <input
+                              id="reg-cargo"
+                              data-testid="register-role-title-input"
+                              type="text"
+                              value={regCargo}
+                              onChange={(e) => setRegCargo(e.target.value)}
+                              placeholder="Ex.: Financeiro, Sócio, RH"
+                              className={INPUT_CLASS}
+                            />
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-role" className={LABEL_CLASS}>
+                              Perfil solicitado *
+                            </label>
+                            <select
+                              id="reg-role"
+                              data-testid="register-profile-select"
+                              value={regRole}
+                              onChange={(e) =>
+                                setRegRole(e.target.value as Exclude<UserRole, 'auditor'>)
+                              }
+                              className={INPUT_CLASS}
+                            >
+                              {EXTERNAL_USER_ALLOWED_ROLES.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-password" className={LABEL_CLASS}>
+                              Senha pessoal *
+                            </label>
+                            <div className="relative">
+                              <input
+                                id="reg-password"
+                                data-testid="register-password-input"
+                                type={showRegPassword ? 'text' : 'password'}
+                                value={regPassword}
+                                onChange={(e) => setRegPassword(e.target.value)}
+                                placeholder="Mínimo 6 caracteres"
+                                className={`${INPUT_CLASS} pr-10`}
+                                autoComplete="new-password"
+                                required
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowRegPassword((prev) => !prev)}
+                                aria-label={showRegPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                {showRegPassword ? (
+                                  <EyeOff className="h-4 w-4" />
+                                ) : (
+                                  <Eye className="h-4 w-4" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label htmlFor="reg-confirm-password" className={LABEL_CLASS}>
+                              Confirmar senha *
+                            </label>
+                            <input
+                              id="reg-confirm-password"
+                              data-testid="register-confirm-password-input"
+                              type={showRegPassword ? 'text' : 'password'}
+                              value={regConfirmPassword}
+                              onChange={(e) => setRegConfirmPassword(e.target.value)}
+                              placeholder="Repita sua senha"
+                              className={INPUT_CLASS}
+                              autoComplete="new-password"
+                              required
+                            />
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Por segurança, novos cadastros passam pela aprovação e vinculação empresarial do Auditor Master antes da liberação de acesso.
+                        </p>
+
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          data-testid="register-submit-btn"
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold shadow-sm transition disabled:opacity-60 cursor-pointer"
+                        >
+                          {loading ? 'Enviando cadastro...' : 'Enviar cadastro para liberação'}
+                        </button>
+                      </form>
+                    )}
+                  </>
+                )}
+
+                {/* ==================== TAB 3: ESQUECI MINHA SENHA ==================== */}
+                {!isSetup && mode === 'recover' && (
+                  <div className="space-y-4">
+                    {recoveryStep === 'identify' && (
+                      <form onSubmit={handleRecoveryIdentify} className="space-y-4">
+                        <div>
+                          <label htmlFor="recover-identifier" className={LABEL_CLASS}>
+                            Nome de usuário ou CPF cadastrado
+                          </label>
+                          <input
+                            id="recover-identifier"
+                            data-testid="recover-identifier-input"
+                            type="text"
+                            value={recoveryIdentifier}
+                            onChange={(e) => setRecoveryIdentifier(e.target.value)}
+                            placeholder="Ex.: mario ou 000.000.000-00"
+                            className={INPUT_CLASS}
+                            autoFocus
+                            required
+                          />
+                        </div>
+
+                        <button
+                          type="submit"
+                          data-testid="recover-continue-btn"
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                        >
+                          Localizar cadastro
+                        </button>
+
+                        <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Sem acesso ao e-mail ou celular?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => switchMode('request_revocation', recoveryIdentifier)}
+                            className="font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                          >
+                            Solicitar ao Auditor Master
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {recoveryStep === 'channel' && recoveryProfile && (
+                      <form onSubmit={handleRecoverySendCode} className="space-y-4">
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3.5 py-3 text-xs">
+                          <div className="text-slate-500 dark:text-slate-400">Conta localizada</div>
+                          <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                            {recoveryProfile.teamMember?.nome || recoveryProfile.authUser.nome}{' '}
+                            <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                              (@{recoveryProfile.authUser.user})
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          <span className={LABEL_CLASS}>
+                            Escolha o canal de verificação (preferencialmente e-mail)
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {recoveryProfile.availableChannels.includes('email') && (
                               <button
                                 type="button"
                                 data-testid="recover-channel-email"
                                 onClick={() => {
-                                  setSelectedChannel('email');
-                                  setContactConfirmation('');
-                                  setDeliveryUnavailableDetail('');
-                                  setError('');
+                                  setRecoveryChannel('email');
+                                  setRecoveryTypedContact('');
+                                  clearFeedback();
                                 }}
-                                className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer ${
-                                  selectedChannel === 'email'
-                                    ? 'border-teal-500 bg-teal-50/80 dark:bg-teal-500/15 text-teal-900 dark:text-teal-200'
-                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+                                className={`rounded-xl border p-3 text-left transition cursor-pointer ${
+                                  recoveryChannel === 'email'
+                                    ? 'border-teal-600 dark:border-teal-400 bg-teal-50/70 dark:bg-teal-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                                 }`}
                               >
-                                <Mail className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
-                                <div className="min-w-0">
-                                  <div className="font-bold">E-mail cadastrado</div>
-                                  <div className="text-[11px] opacity-80 truncate">
-                                    {resolvedProfile.maskedEmail}
-                                  </div>
+                                <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                                  <Mail className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                  <span>E-mail cadastrado</span>
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 mt-1 truncate">
+                                  {recoveryProfile.maskedEmail}
                                 </div>
                               </button>
                             )}
 
-                            {resolvedProfile.availableChannels.includes('phone') && (
+                            {recoveryProfile.availableChannels.includes('phone') && (
                               <button
                                 type="button"
                                 data-testid="recover-channel-phone"
                                 onClick={() => {
-                                  setSelectedChannel('phone');
-                                  setContactConfirmation('');
-                                  setDeliveryUnavailableDetail('');
-                                  setError('');
+                                  setRecoveryChannel('phone');
+                                  setRecoveryTypedContact('');
+                                  clearFeedback();
                                 }}
-                                className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition cursor-pointer ${
-                                  selectedChannel === 'phone'
-                                    ? 'border-teal-500 bg-teal-50/80 dark:bg-teal-500/15 text-teal-900 dark:text-teal-200'
-                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
+                                className={`rounded-xl border p-3 text-left transition cursor-pointer ${
+                                  recoveryChannel === 'phone'
+                                    ? 'border-teal-600 dark:border-teal-400 bg-teal-50/70 dark:bg-teal-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                                 }`}
                               >
-                                <Phone className="h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
-                                <div className="min-w-0">
-                                  <div className="font-bold">Celular / WhatsApp cadastrado</div>
-                                  <div className="text-[11px] opacity-80 truncate">
-                                    {resolvedProfile.maskedPhone}
-                                  </div>
+                                <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                                  <Smartphone className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                  <span>Celular cadastrado</span>
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 mt-1">
+                                  {recoveryProfile.maskedPhone}
                                 </div>
                               </button>
                             )}
                           </div>
                         </div>
 
-                        <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                          {selectedChannel === 'email'
-                            ? 'Confirme seu e-mail cadastrado *'
-                            : 'Confirme seu celular cadastrado (com DDD) *'}
+                        <div>
+                          <label htmlFor="recover-contact" className={LABEL_CLASS}>
+                            {recoveryChannel === 'email'
+                              ? 'Confirme seu e-mail completo para validar a identidade'
+                              : 'Confirme seu número de celular com DDD'}
+                          </label>
                           <input
-                            type={selectedChannel === 'email' ? 'email' : 'tel'}
-                            required
-                            data-testid="recover-confirm-contact-input"
-                            value={contactConfirmation}
+                            id="recover-contact"
+                            data-testid="recover-contact-input"
+                            type={recoveryChannel === 'email' ? 'email' : 'tel'}
+                            value={recoveryTypedContact}
                             onChange={(e) =>
-                              setContactConfirmation(
-                                selectedChannel === 'phone'
+                              setRecoveryTypedContact(
+                                recoveryChannel === 'phone'
                                   ? formatBrPhoneInput(e.target.value)
                                   : e.target.value,
                               )
                             }
                             placeholder={
-                              selectedChannel === 'email'
-                                ? 'Digite o e-mail completo cadastrado'
-                                : '(68) 99999-0000'
+                              recoveryChannel === 'email'
+                                ? 'nome@empresa.com.br'
+                                : '(11) 99999-0000'
                             }
-                            className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
+                            className={INPUT_CLASS}
+                            required
                           />
-                        </label>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearFeedback();
+                              setRecoveryStep('identify');
+                            }}
+                            className="sm:w-auto min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+                          >
+                            Voltar
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={loading}
+                            data-testid="recover-send-code-btn"
+                            className="flex-1 min-h-[44px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
+                          >
+                            {loading ? 'Enviando código...' : 'Enviar código de verificação'}
+                          </button>
+                        </div>
+
+                        {(recoveryDispatchUnavailable || true) && (
+                          <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Não consegue receber o código?
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                switchMode('request_revocation', recoveryProfile.authUser.user)
+                              }
+                              className="font-bold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                            >
+                              Solicitar revogação ao Auditor Master
+                            </button>
+                          </div>
+                        )}
+                      </form>
+                    )}
+
+                    {recoveryStep === 'verify' && recoveryProfile && (
+                      <form onSubmit={handleRecoveryVerifyAndReset} className="space-y-4">
+                        {recoveryDeliveryNote && (
+                          <div className="rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50/80 dark:bg-teal-950/40 px-3.5 py-2.5 text-xs text-teal-900 dark:text-teal-200">
+                            {recoveryDeliveryNote}
+                          </div>
+                        )}
+
+                        <div>
+                          <label htmlFor="recover-otp" className={LABEL_CLASS}>
+                            Código de 6 dígitos
+                          </label>
+                          <input
+                            id="recover-otp"
+                            data-testid="recover-otp-input"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={recoveryCode}
+                            onChange={(e) => setRecoveryCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                            placeholder="000000"
+                            className={`${INPUT_CLASS} font-mono text-center tracking-[0.35em] font-bold text-base tabular-nums`}
+                            required
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                          <div>
+                            <label htmlFor="recover-new-pass" className={LABEL_CLASS}>
+                              Nova senha
+                            </label>
+                            <input
+                              id="recover-new-pass"
+                              type="password"
+                              value={recoveryNewPassword}
+                              onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                              placeholder="Mínimo 6 caracteres"
+                              className={INPUT_CLASS}
+                              autoComplete="new-password"
+                              required
+                            />
+                          </div>
+                          <div>
+                            <label htmlFor="recover-confirm-pass" className={LABEL_CLASS}>
+                              Confirmar nova senha
+                            </label>
+                            <input
+                              id="recover-confirm-pass"
+                              type="password"
+                              value={recoveryConfirmPassword}
+                              onChange={(e) => setRecoveryConfirmPassword(e.target.value)}
+                              placeholder="Repita a nova senha"
+                              className={INPUT_CLASS}
+                              autoComplete="new-password"
+                              required
+                            />
+                          </div>
+                        </div>
 
                         <button
                           type="submit"
-                          disabled={dispatchLoading}
-                          data-testid="recover-send-code-btn"
-                          className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer disabled:opacity-60"
+                          disabled={loading}
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
                         >
-                          {dispatchLoading ? 'Enviando código...' : 'Enviar código de recuperação'}
+                          {loading ? 'Validando...' : 'Redefinir senha'}
                         </button>
                       </form>
-                    ) : (
-                      <div className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-2">
-                        <p className="font-semibold">
-                          Este cadastro não possui e-mail ou celular registrado para recuperação
-                          automática.
-                        </p>
+                    )}
+
+                    {recoveryStep === 'done' && (
+                      <div className="space-y-4">
+                        <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2.5">
+                          <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <div>
+                            <div className="font-bold text-sm">Senha redefinida com sucesso</div>
+                            <p className="mt-1">
+                              Você já pode entrar normalmente utilizando seu nome de usuário ou CPF e a nova senha.
+                            </p>
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          onClick={() =>
-                            openRevocationRequestMode({
-                              identifier: resolvedProfile.authUser.user,
-                              canalTentado: 'nenhum',
-                            })
-                          }
-                          className="w-full rounded-lg bg-amber-600 hover:bg-amber-700 text-white py-2 px-3 text-xs font-extrabold transition cursor-pointer"
+                          onClick={() => switchMode('login')}
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
                         >
-                          Solicitar revogação ao Auditor Master
+                          Ir para Entrar
                         </button>
                       </div>
                     )}
                   </div>
                 )}
 
-                {deliveryUnavailableDetail && (
-                  <div
-                    data-testid="recover-delivery-unavailable-box"
-                    className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-500/10 p-3.5 text-xs text-amber-950 dark:text-amber-200 space-y-2.5"
-                  >
-                    <div className="flex items-start gap-2">
-                      <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                      <p className="leading-relaxed">{deliveryUnavailableDetail}</p>
+                {/* ==================== AUDITOR MASTER REVOCATION REQUEST ==================== */}
+                {!isSetup && mode === 'request_revocation' && (
+                  <div className="space-y-4">
+                    {revocationResult ? (
+                      <div className="space-y-4">
+                        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/35 p-4 text-xs text-amber-950 dark:text-amber-200 space-y-2">
+                          <div className="flex items-center gap-2 font-bold text-sm">
+                            <ShieldAlert className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <span>
+                              {revocationResult.reusedExisting
+                                ? 'Solicitação já registrada'
+                                : 'Solicitação enviada ao Auditor Master'}
+                            </span>
+                          </div>
+                          <p>
+                            Protocolo:{' '}
+                            <strong className="font-mono tabular-nums">
+                              {revocationResult.protocol}
+                            </strong>
+                            . O Auditor Master analisará o pedido e poderá revogar sua senha atual gerando uma credencial temporária.
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => switchMode('login')}
+                          className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                        >
+                          Voltar para Entrar
+                        </button>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleRevocationSubmit} className="space-y-4">
+                        <div>
+                          <label htmlFor="rev-identifier" className={LABEL_CLASS}>
+                            Nome de usuário ou CPF *
+                          </label>
+                          <input
+                            id="rev-identifier"
+                            type="text"
+                            value={revocationIdentifier}
+                            onChange={(e) => setRevocationIdentifier(e.target.value)}
+                            placeholder="Ex.: mario ou 000.000.000-00"
+                            className={INPUT_CLASS}
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="rev-contact" className={LABEL_CLASS}>
+                            E-mail ou telefone para retorno
+                          </label>
+                          <div className="relative">
+                            <Phone className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              id="rev-contact"
+                              type="text"
+                              value={revocationContact}
+                              onChange={(e) => setRevocationContact(e.target.value)}
+                              placeholder="Contato alternativo (opcional)"
+                              className={`${INPUT_CLASS} pl-10`}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="rev-motivo" className={LABEL_CLASS}>
+                            Motivo da solicitação *
+                          </label>
+                          <textarea
+                            id="rev-motivo"
+                            rows={3}
+                            value={revocationMotivo}
+                            onChange={(e) => setRevocationMotivo(e.target.value)}
+                            placeholder="Explique por que não foi possível recuperar a senha pelo e-mail ou celular cadastrado..."
+                            className={INPUT_CLASS}
+                            required
+                          />
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => switchMode('recover', revocationIdentifier)}
+                            className="sm:w-auto min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <ArrowLeft className="h-3.5 w-3.5" />
+                            Voltar
+                          </button>
+                          <button
+                            type="submit"
+                            className="flex-1 min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white py-2.5 px-4 text-sm font-bold transition cursor-pointer"
+                          >
+                            Registrar pedido ao Auditor Master
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                )}
+
+                {/* ==================== FORCED PASSWORD CHANGE ==================== */}
+                {!isSetup && mode === 'force_change_password' && forcedUser && (
+                  <form onSubmit={handleForcedPasswordSubmit} className="space-y-4">
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3.5 py-2.5 text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">Usuário autenticado:</span>{' '}
+                      <strong className="text-slate-900 dark:text-white">{forcedUser.nome}</strong>
                     </div>
+
+                    <div>
+                      <label htmlFor="forced-new-pass" className={LABEL_CLASS}>
+                        Nova senha pessoal *
+                      </label>
+                      <input
+                        id="forced-new-pass"
+                        type="password"
+                        value={forcedNewPassword}
+                        onChange={(e) => setForcedNewPassword(e.target.value)}
+                        placeholder="Mínimo 6 caracteres"
+                        className={INPUT_CLASS}
+                        autoComplete="new-password"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="forced-confirm-pass" className={LABEL_CLASS}>
+                        Confirmar nova senha *
+                      </label>
+                      <input
+                        id="forced-confirm-pass"
+                        type="password"
+                        value={forcedConfirmPassword}
+                        onChange={(e) => setForcedConfirmPassword(e.target.value)}
+                        placeholder="Repita a nova senha"
+                        className={INPUT_CLASS}
+                        autoComplete="new-password"
+                        required
+                      />
+                    </div>
+
                     <button
-                      type="button"
-                      data-testid="escalate-to-master-btn"
-                      onClick={() =>
-                        openRevocationRequestMode({
-                          identifier: resolvedProfile?.authUser.user || recoverIdentifier,
-                          canalTentado: selectedChannel,
-                        })
-                      }
-                      className="w-full rounded-lg bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 py-2 px-3 text-xs font-extrabold transition cursor-pointer"
+                      type="submit"
+                      disabled={loading}
+                      className="w-full min-h-[46px] rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white py-2.5 px-4 text-sm font-bold transition disabled:opacity-60 cursor-pointer"
                     >
-                      Solicitar revogação de senha ao Auditor Master
+                      {loading ? 'Salvando senha...' : 'Salvar nova senha e entrar'}
                     </button>
-                  </div>
+                  </form>
                 )}
-
-                {error && (
-                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400" role="alert">
-                    {error}
-                  </p>
-                )}
-
-                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-center space-y-1">
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Não tem mais acesso ao e-mail ou celular cadastrado?
-                  </p>
-                  <button
-                    type="button"
-                    data-testid="open-revocation-request-btn"
-                    onClick={() =>
-                      openRevocationRequestMode({
-                        identifier: resolvedProfile?.authUser.user || recoverIdentifier,
-                        canalTentado: resolvedProfile?.availableChannels.length
-                          ? selectedChannel
-                          : 'nenhum',
-                      })
-                    }
-                    className="text-xs font-bold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
-                  >
-                    Solicitar revogação de senha ao Auditor Master
-                  </button>
-                </div>
               </div>
-            )}
-
-            {recoverStep === 'verify_code' && (
-              <form onSubmit={handleVerifyAndResetPassword} className="space-y-3">
-                {infoNotice && (
-                  <div className="rounded-xl border border-teal-200 dark:border-teal-500/30 bg-teal-50/80 dark:bg-teal-500/10 p-3 text-xs font-semibold text-teal-800 dark:text-teal-200">
-                    {infoNotice}
-                  </div>
-                )}
-
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Código de verificação (6 dígitos) *
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    required
-                    data-testid="recover-otp-input"
-                    value={recoveryCode}
-                    onChange={(e) => setRecoveryCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="000000"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-center font-mono text-base font-extrabold tracking-[0.35em] text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Nova senha *
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    autoComplete="new-password"
-                    data-testid="recover-new-password-input"
-                    value={recoveryNewPassword}
-                    onChange={(e) => setRecoveryNewPassword(e.target.value)}
-                    placeholder="Mínimo 6 caracteres"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Confirmar nova senha *
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    autoComplete="new-password"
-                    data-testid="recover-confirm-password-input"
-                    value={recoveryConfirmPassword}
-                    onChange={(e) => setRecoveryConfirmPassword(e.target.value)}
-                    placeholder="Repita a nova senha"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                {error && (
-                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400" role="alert">
-                    {error}
-                  </p>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={verifyLoading}
-                  data-testid="recover-confirm-reset-btn"
-                  className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer disabled:opacity-60"
-                >
-                  {verifyLoading ? 'Validando código...' : 'Confirmar e alterar senha'}
-                </button>
-
-                <div className="pt-2 text-center">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openRevocationRequestMode({
-                        identifier: resolvedProfile?.authUser.user || recoverIdentifier,
-                        canalTentado: selectedChannel,
-                      })
-                    }
-                    className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
-                  >
-                    Não recebi o código — Solicitar revogação ao Auditor Master
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {recoverStep === 'done' && (
-              <div className="space-y-4 text-center py-2">
-                <CheckCircle2 className="h-10 w-10 text-teal-600 dark:text-teal-400 mx-auto" />
-                <div className="space-y-1">
-                  <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                    Senha redefinida com sucesso
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Agora você já pode entrar no sistema utilizando sua nova senha.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={returnToLogin}
-                  className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
-                >
-                  Ir para o login
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* MODE 4: REQUEST PASSWORD REVOCATION TO AUDITOR MASTER */}
-        {!isSetup && mode === 'request_revocation' && (
-          <div
-            data-testid="request-revocation-panel"
-            className="rounded-2xl border border-slate-200/90 dark:border-slate-700/80 bg-white/95 dark:bg-[#111A2E]/95 backdrop-blur-md p-6 shadow-[0_20px_44px_-22px_rgba(15,23,42,0.22)]"
-          >
-            <div className="mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={openRecoverMode}
-                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white mb-2 cursor-pointer"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>Voltar para recuperação</span>
-              </button>
-              <h1 className="font-display text-lg font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
-                Solicitar revogação ao Auditor Master
-              </h1>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Quando não for possível recuperar pelo e-mail ou celular cadastrado, somente o{' '}
-                <strong>Auditor Master</strong> pode revogar sua senha mediante esta solicitação.
-              </p>
             </div>
-
-            {submittedRevocation ? (
-              <div
-                data-testid="revocation-request-confirmed"
-                className="space-y-4 text-center py-2"
-              >
-                <ShieldCheck className="h-10 w-10 text-teal-600 dark:text-teal-400 mx-auto" />
-                <div className="space-y-1.5">
-                  <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                    {submittedRevocation.reusedExisting
-                      ? 'Solicitação já registrada e aguardando análise'
-                      : 'Solicitação enviada ao Auditor Master'}
-                  </h2>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Protocolo:{' '}
-                    <strong className="font-mono text-teal-700 dark:text-teal-300">
-                      {submittedRevocation.request.protocolo}
-                    </strong>
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Usuário: <strong>{submittedRevocation.request.targetUserName}</strong> (
-                    <span className="font-mono">{submittedRevocation.request.targetLogin}</span>).
-                    Assim que o Auditor Master aprovar e revogar sua senha, ele informará sua senha
-                    temporária de acesso.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={returnToLogin}
-                  className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
-                >
-                  Voltar para o login
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleSubmitRevocationRequest} className="space-y-3">
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Seu usuário (login, código USR, CPF/CNPJ, e-mail ou celular) *
-                  <input
-                    type="text"
-                    required
-                    data-testid="revocation-identifier-input"
-                    value={revIdentifier}
-                    onChange={(e) => setRevIdentifier(e.target.value)}
-                    placeholder="Ex.: ana.silva ou 000.000.000-00"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Motivo da solicitação *
-                  <textarea
-                    required
-                    rows={3}
-                    minLength={8}
-                    data-testid="revocation-reason-input"
-                    value={revMotivo}
-                    onChange={(e) => setRevMotivo(e.target.value)}
-                    placeholder="Explique por que não conseguiu recuperar pelo e-mail ou celular cadastrado..."
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Contato alternativo para retorno (opcional)
-                  <input
-                    type="text"
-                    data-testid="revocation-contact-input"
-                    value={revContatoRetorno}
-                    onChange={(e) => setRevContatoRetorno(e.target.value)}
-                    placeholder="Telefone ou e-mail alternativo para receber a senha temporária"
-                    className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-2 text-sm font-normal text-slate-900 dark:text-slate-100"
-                  />
-                </label>
-
-                {error && (
-                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400" role="alert">
-                    {error}
-                  </p>
-                )}
-
-                <button
-                  type="submit"
-                  data-testid="revocation-submit-btn"
-                  className="w-full rounded-xl apex-btn-gold py-2.5 text-sm font-extrabold transition cursor-pointer"
-                >
-                  Enviar solicitação ao Auditor Master
-                </button>
-              </form>
-            )}
-          </div>
-        )}
+          </main>
+        </div>
       </div>
     </div>
   );
-}
+};

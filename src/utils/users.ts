@@ -499,14 +499,16 @@ export const syncAccountantsFromUsers = (
 export const findAuthUserByIdentifier = (
   users: LocalUser[],
   rawIdentifier: string,
+  team: readonly TeamMember[] = [],
 ): LocalUser | undefined => {
   const trimmed = rawIdentifier.trim();
   if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
   const normInputDoc = normalizeDocIdentifier(trimmed);
   const inputDigits = trimmed.replace(/\D/g, '');
+  const looksLikeFormattedCpf = /^\d{3}\.\d{3}\.\d{3}-\d{2}$/.test(trimmed);
   const inputPhoneTail =
-    inputDigits.length >= 10
+    !looksLikeFormattedCpf && inputDigits.length >= 10
       ? inputDigits.startsWith('55') && inputDigits.length >= 12
         ? inputDigits.slice(2)
         : inputDigits
@@ -515,25 +517,65 @@ export const findAuthUserByIdentifier = (
   const upperTrimmed = normalizeEntityCode(trimmed);
   const compactTrimmed = upperTrimmed.replace(/[^A-Z0-9]/g, '');
 
-  return users.find((u) => {
-    if (u.user.trim().toLowerCase() === lower) return true;
-    if (u.codigo) {
-      const uCode = normalizeEntityCode(u.codigo);
-      if (uCode === upperTrimmed) return true;
-      if (compactTrimmed && uCode.replace(/[^A-Z0-9]/g, '') === compactTrimmed) return true;
-    }
-    if (u.email && u.email.trim().toLowerCase() === lower) return true;
-    if (inputPhoneTail && u.telefone) {
-      const userDigits = u.telefone.replace(/\D/g, '');
-      const userPhoneTail =
-        userDigits.startsWith('55') && userDigits.length >= 12 ? userDigits.slice(2) : userDigits;
-      if (userPhoneTail && userPhoneTail === inputPhoneTail) return true;
-    }
-    if (normInputDoc && u.documento) {
-      return normalizeDocIdentifier(u.documento, u.docTipo) === normInputDoc;
-    }
-    return false;
+  const findLinkedMember = (u: LocalUser): TeamMember | undefined =>
+    team.find(
+      (m) => m.id === u.id || m.user.trim().toLowerCase() === u.user.trim().toLowerCase(),
+    );
+
+  // 1. Exact username match (highest priority)
+  const byUsername = users.find((u) => u.user.trim().toLowerCase() === lower);
+  if (byUsername) return byUsername;
+
+  // 2. Exact CPF/CNPJ/document match across LocalUser and linked TeamMember
+  if (normInputDoc) {
+    const byDocument = users.find((u) => {
+      if (u.documento && normalizeDocIdentifier(u.documento, u.docTipo) === normInputDoc) {
+        return true;
+      }
+      const member = findLinkedMember(u);
+      return Boolean(
+        member?.documento &&
+          normalizeDocIdentifier(member.documento, member.docTipo) === normInputDoc,
+      );
+    });
+    if (byDocument) return byDocument;
+  }
+
+  // 3. User code (USR-0001 / USR0001)
+  const byCode = users.find((u) => {
+    const code = u.codigo || findLinkedMember(u)?.codigo;
+    if (!code) return false;
+    const uCode = normalizeEntityCode(code);
+    return (
+      uCode === upperTrimmed ||
+      (Boolean(compactTrimmed) && uCode.replace(/[^A-Z0-9]/g, '') === compactTrimmed)
+    );
   });
+  if (byCode) return byCode;
+
+  // 4. Exact e-mail match
+  const byEmail = users.find((u) => {
+    const email = (u.email || findLinkedMember(u)?.email || '').trim().toLowerCase();
+    return Boolean(email && email === lower);
+  });
+  if (byEmail) return byEmail;
+
+  // 5. Phone fallback (only when not colliding with an already-matched CPF or formatted CPF)
+  if (inputPhoneTail) {
+    const byPhone = users.find((u) => {
+      const phone = u.telefone || findLinkedMember(u)?.telefone;
+      if (!phone) return false;
+      const userDigits = phone.replace(/\D/g, '');
+      const userPhoneTail =
+        userDigits.startsWith('55') && userDigits.length >= 12
+          ? userDigits.slice(2)
+          : userDigits;
+      return Boolean(userPhoneTail && userPhoneTail === inputPhoneTail);
+    });
+    if (byPhone) return byPhone;
+  }
+
+  return undefined;
 };
 
 export const mergeMemberIntoAuthUsers = (

@@ -59,6 +59,7 @@ import {
   MainView,
   ManagementSubView,
   PessoalSubView,
+  PortalRequest,
   ScheduledBackupConfig,
   SettingsSubView,
   SupportSubView,
@@ -79,6 +80,7 @@ import {
   countPendingRevocationRequests,
 } from './utils/passwordRecovery';
 import { countPendingExternalUserRequests } from './utils/externalUserOnboarding';
+import { resolvePostLoginMainView } from './utils/loginAccess';
 import {
   AUTH_STORAGE_KEY,
   buildBackupJson,
@@ -1635,12 +1637,36 @@ export default function App() {
       stateRef.current.c,
       stateRef.current.config.prest.nome,
     );
+    const resolvedRole: UserRole =
+      user.user === 'demo' ? 'auditor' : matched?.papel || user.papel;
+    const resolvedPerms = resolveStaffPermissions(
+      resolvedRole,
+      user.user === 'demo'
+        ? user.permissions
+        : matched?.permissions || user.permissions,
+    );
+    const resolvedModules = resolveUserAllowedModules(
+      user.user === 'demo' ? null : matched || user,
+      resolvedRole,
+      resolvedPerms,
+      false,
+    );
+    const targetView = resolvePostLoginMainView({
+      role: resolvedRole,
+      isOriginalMaster: resolvedRole === 'auditor',
+      isCompanyRestricted: binding.isRestrictedToCompany,
+      allowedModules: resolvedModules,
+    });
+
     setSessionUserKey(user.user);
     setCurrentUser(user);
     setSimulatedSessionRole(null);
+    setMainView(targetView);
     if (binding.isRestrictedToCompany) {
       setActiveClientId(binding.empresaId);
       setSelectedAreaClientId(binding.empresaId);
+    } else {
+      setActiveClientId('');
     }
 
     const actor = formatActorWithCode(user.nome, matched?.codigo || user.codigo);
@@ -1662,6 +1688,33 @@ export default function App() {
       ].slice(-300),
     }));
     notify(`Sessão iniciada como ${user.nome}.`, true);
+  };
+
+  const handleRegisterNewUserRequest = (
+    req: PortalRequest,
+  ): { ok: true; protocol: string } | { ok: false; error: string } => {
+    markLocalStateUserEdited();
+    setState((prev) => ({
+      ...prev,
+      portalRequests: [req, ...prev.portalRequests],
+      audit: [
+        ...prev.audit,
+        {
+          id: uid(),
+          q: req.nome,
+          a: `Solicitou cadastro de usuário (${req.loginDesejado || req.email}) para "${req.empresa}" — Protocolo ${req.protocolo || 'EXT'}`,
+          t: Date.now(),
+          empresaId: req.cli,
+          empresaNome: req.empresa,
+        },
+      ].slice(-300),
+    }));
+    setUserMutationVersion((v) => v + 1);
+    notify(
+      `Cadastro recebido (${req.protocolo || 'EXT'}). Aguarde aprovação do Auditor Master.`,
+      true,
+    );
+    return { ok: true, protocol: req.protocolo || 'EXT' };
   };
 
   const handleCompletePasswordReset = (
@@ -2149,13 +2202,17 @@ export default function App() {
         <LoginScreen
           users={authUsers}
           team={state.team}
+          clients={state.c}
           portalRequests={state.portalRequests}
           officeName={state.config.prest.nome}
           brand={state.config.prest.brand}
+          themeMode={themeMode}
+          onCycleTheme={handleCycleTheme}
           onCreateFirstAdmin={handleCreateFirstAdmin}
           onLoginSuccess={handleLoginSuccess}
           onCompletePasswordReset={handleCompletePasswordReset}
           onRequestPasswordRevocation={handleRequestPasswordRevocation}
+          onRegisterNewUserRequest={handleRegisterNewUserRequest}
           onImportInitialSnapshot={async (fileName, rawText) => {
             const parsed = parseVercelSnapshotOrBackup(rawText);
             if (!parsed.ok) {

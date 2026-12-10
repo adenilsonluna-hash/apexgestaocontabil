@@ -102,14 +102,18 @@ export const resolveUserRecoveryProfile = (
   const trimmed = rawIdentifier.trim();
   if (!trimmed) return null;
 
-  let authUser = findAuthUserByIdentifier([...authUsers], trimmed);
+  let authUser = findAuthUserByIdentifier([...authUsers], trimmed, [...team]);
 
   // Fallback: match against TeamMember email/phone/cpf/login and bridge back to LocalUser
   if (!authUser) {
     const lower = trimmed.toLowerCase();
+    const normDoc = normalizeDocIdentifier(trimmed);
     const phoneDigits = normalizeBrPhoneDigits(trimmed);
     const matchedMember = team.find((m) => {
       if (m.user.trim().toLowerCase() === lower) return true;
+      if (normDoc && m.documento && normalizeDocIdentifier(m.documento, m.docTipo) === normDoc) {
+        return true;
+      }
       if (m.email && normalizeRecoveryEmail(m.email) === lower) return true;
       if (phoneDigits.length >= 10 && m.telefone && normalizeBrPhoneDigits(m.telefone) === phoneDigits) {
         return true;
