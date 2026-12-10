@@ -39,9 +39,13 @@ import { GoogleDriveUser } from '../utils/googleDrive';
 import {
   BackupSummary,
   buildBackupJson,
-  parseBackupJson,
+  exportAllStoredBlobs,
   triggerDownload,
 } from '../utils/storage';
+import {
+  parseVercelSnapshotOrBackup,
+  ParsedVercelSnapshotResult,
+} from '../utils/vercelBaseSync';
 import { applyTaxDefaultsToReminders } from '../utils/taxReminders';
 import { clampPayableAlertDays, clampReceivableAlertDays } from '../utils/finance';
 import { syncSelfOfficeClientWithProvider } from '../utils/selfOfficeClient';
@@ -64,13 +68,14 @@ import {
 } from '../utils/brDocuments';
 import { lookupCnpjReceitaFederal } from '../utils/receitaFederal';
 import { normalizeAlertRemindersConfig } from '../utils/alertReminders';
-import { formatDate, todayIso } from '../utils/format';
+import { formatDate, brl, todayIso } from '../utils/format';
 import { AlertRemindersSettingsSection } from '../components/AlertRemindersSettingsSection';
 import { AddressFields } from '../components/AddressFields';
 import { BrandCustomizationEditor } from '../components/BrandCustomizationModal';
 import { CertificateVaultSection } from '../components/CertificateVaultSection';
 import { DocumentThemeGallery } from '../components/DocumentThemeSelector';
 import { DriveStateBackupCard } from '../components/DriveStateBackupCard';
+import { VercelBaseSyncCard } from '../components/VercelBaseSyncCard';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { TypedDocumentInput, TypedPhoneInput } from '../components/MaskedInputs';
 import { ManualSignatureUploadField } from '../components/ManualSignatureUploadField';
@@ -103,6 +108,11 @@ interface SettingsViewProps {
   hasDriveToken: boolean;
   onUpdateState: (updater: (prev: AppState) => AppState, auditAction?: string) => void;
   onImportState: (next: AppState) => void;
+  onImportFullSnapshot?: (
+    parsed: ParsedVercelSnapshotResult,
+    sourceLabel: string,
+  ) => Promise<void>;
+  onRollbackPreSync?: () => void;
   onSyncAuthUsers: (updater: (prev: LocalUser[]) => LocalUser[]) => void;
   onOpenDriveModal: (clientId?: string | null) => void;
   onDriveSignIn: (loginHint?: string) => Promise<string | null>;
@@ -136,7 +146,7 @@ const SETTINGS_TABS: Array<{ id: SettingsSubView; label: string }> = [
   { id: 'alertas', label: 'Alertas e Lembretes' },
   { id: 'impostos', label: 'Impostos Padrão' },
   { id: 'drive', label: 'Google Drive' },
-  { id: 'backup', label: 'Backup de Estado' },
+  { id: 'backup', label: 'Backup e Deploy Vercel' },
 ];
 
 export function SettingsView({
@@ -150,6 +160,8 @@ export function SettingsView({
   hasDriveToken,
   onUpdateState,
   onImportState,
+  onImportFullSnapshot,
+  onRollbackPreSync,
   onSyncAuthUsers,
   onOpenDriveModal,
   onDriveSignIn,
@@ -305,8 +317,7 @@ export function SettingsView({
   const [restorePreview, setRestorePreview] = useState<{
     fileName: string;
     summary: BackupSummary;
-    nextState: AppState;
-    nextUsers?: LocalUser[];
+    parsed: ParsedVercelSnapshotResult;
   } | null>(null);
 
   const canConfigure = effectivePerms.configurarSistema;
@@ -434,15 +445,19 @@ export function SettingsView({
   };
 
   const handleBackup = async () => {
-    const jsonContent = buildBackupJson(state, authUsers);
+    const exportedBlobs = await exportAllStoredBlobs();
+    const jsonContent = buildBackupJson(state, authUsers, exportedBlobs.blobs);
     const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
     await triggerDownload(`apex-backup-${today}.json`, blob);
-    onUpdateState((prev) => prev, 'Gerou backup completo em JSON');
-    onNotify('Backup completo exportado com sucesso.', true);
+    onUpdateState(
+      (prev) => prev,
+      `Gerou backup completo em JSON (${state.c.length} empresas, ${exportedBlobs.exportedCount} anexo(s))`,
+    );
+    onNotify('Backup completo exportado com sucesso (incluindo contas, clientes e anexos).', true);
   };
 
   const handlePrepareRestoreFromRaw = (fileName: string, rawText: string) => {
-    const result = parseBackupJson(rawText);
+    const result = parseVercelSnapshotOrBackup(rawText);
     if (!result.ok) {
       onNotify(result.error);
       return;
@@ -450,8 +465,7 @@ export function SettingsView({
     setRestorePreview({
       fileName,
       summary: result.summary,
-      nextState: result.state,
-      nextUsers: result.authUsers,
+      parsed: result,
     });
   };
 
@@ -467,18 +481,22 @@ export function SettingsView({
     }
   };
 
-  const handleConfirmRestore = () => {
+  const handleConfirmRestore = async () => {
     if (!restorePreview) return;
-    onImportState(restorePreview.nextState);
-    if (restorePreview.nextUsers) {
-      onSyncAuthUsers(() => restorePreview.nextUsers as LocalUser[]);
+    if (onImportFullSnapshot) {
+      await onImportFullSnapshot(restorePreview.parsed, restorePreview.fileName);
+    } else {
+      onImportState(restorePreview.parsed.state);
+      if (restorePreview.parsed.authUsers) {
+        onSyncAuthUsers(() => restorePreview.parsed.authUsers as LocalUser[]);
+      }
+      onUpdateState(
+        (prev) => prev,
+        `Restaurou backup JSON "${restorePreview.fileName}" (${restorePreview.summary.clients} cliente(s))`,
+      );
+      onNotify('Dados restaurados com sucesso!', true);
     }
-    onUpdateState(
-      (prev) => prev,
-      `Restaurou backup JSON "${restorePreview.fileName}" (${restorePreview.summary.clients} cliente(s))`,
-    );
     setRestorePreview(null);
-    onNotify('Dados restaurados com sucesso!', true);
   };
 
   return (
@@ -1014,9 +1032,20 @@ export function SettingsView({
         </section>
       )}
 
-      {/* TAB 4: BACKUP DE ESTADO (LOCAL + GOOGLE DRIVE) */}
+      {/* TAB 4: BACKUP DE ESTADO + PUBLICAÇÃO VERCEL / GITHUB */}
       {subTab === 'backup' && (
         <div className="space-y-4">
+          <VercelBaseSyncCard
+            state={state}
+            authUsers={authUsers}
+            canConfigure={canConfigure}
+            onSelectLocalFileToReplace={() => restoreInputRef.current?.click()}
+            onPrepareRestoreFromRaw={handlePrepareRestoreFromRaw}
+            onRollbackPreSync={onRollbackPreSync}
+            onAuditAction={(action) => onUpdateState((prev) => prev, action)}
+            onNotify={onNotify}
+          />
+
           <section className="rounded-xl border border-[#E0E4EC] dark:border-[#22314D] bg-white dark:bg-[#111F36] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -1135,18 +1164,62 @@ export function SettingsView({
                   </strong>
                 </div>
               )}
-              <div>
-                <span className="text-[#4B5A73] dark:text-[#B3BFD3]">Conteúdo:</span>{' '}
-                <strong className="font-mono-num">
-                  {restorePreview.summary.clients} empresas ·{' '}
-                  {restorePreview.summary.entries} lançamentos ·{' '}
-                  {restorePreview.summary.documents} documentos
-                </strong>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Clientes / Empresas
+                  </span>
+                  <strong className="font-mono-num text-[#0B1F40] dark:text-[#F1F3F8]">
+                    {restorePreview.summary.clients}
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Usuários / Equipe
+                  </span>
+                  <strong className="font-mono-num text-[#0B1F40] dark:text-[#F1F3F8]">
+                    {restorePreview.summary.authUsersCount} acessos · {restorePreview.summary.teamMembers} equipe
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Contas a Receber
+                  </span>
+                  <strong className="font-mono-num text-emerald-700 dark:text-emerald-300">
+                    {restorePreview.summary.receivablesCount} ({brl(restorePreview.summary.totalReceivablesValue)})
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Contas a Pagar
+                  </span>
+                  <strong className="font-mono-num text-rose-700 dark:text-rose-300">
+                    {restorePreview.summary.payablesCount} ({brl(restorePreview.summary.totalPayablesValue)})
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Contratos / Fornecedores
+                  </span>
+                  <strong className="font-mono-num text-[#0B1F40] dark:text-[#F1F3F8]">
+                    {restorePreview.summary.contracts} · {restorePreview.summary.suppliers}
+                  </strong>
+                </div>
+                <div className="rounded-lg bg-white dark:bg-[#111F36] border border-[#E0E4EC] dark:border-[#22314D] px-2.5 py-1.5">
+                  <span className="block text-[10px] text-[#4B5A73] dark:text-[#B3BFD3]">
+                    Documentos / Anexos
+                  </span>
+                  <strong className="font-mono-num text-[#0B1F40] dark:text-[#F1F3F8]">
+                    {restorePreview.summary.documents} docs · {restorePreview.summary.embeddedBlobsCount} anexos
+                  </strong>
+                </div>
               </div>
             </div>
 
             <p className="text-xs text-[#B03A2E] dark:text-[#F07B6E] font-semibold">
-              Atenção: restaurar este arquivo substituirá os dados atuais em armazenamento local do navegador.
+              Atenção: confirmar esta importação substituirá a base antiga deste navegador por
+              todas as informações deste pacote (um backup de segurança automático é salvo antes da
+              substituição).
             </p>
 
             <div className="flex justify-end gap-2 pt-1">
@@ -1159,10 +1232,11 @@ export function SettingsView({
               </button>
               <button
                 type="button"
-                onClick={handleConfirmRestore}
-                className="rounded-xl bg-[#0B1F40] dark:bg-[#D4A437] text-white dark:text-[#1A1305] px-4 py-2 text-xs font-bold cursor-pointer"
+                data-testid="btn-confirm-restore-snapshot"
+                onClick={() => void handleConfirmRestore()}
+                className="rounded-xl bg-[#0B1F40] dark:bg-[#D4A437] text-white dark:text-[#1A1305] px-4 py-2 text-xs font-extrabold hover:brightness-110 cursor-pointer"
               >
-                Confirmar restauração
+                Confirmar e substituir base
               </button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { ChangeEvent, FormEvent, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   Phone,
   ShieldAlert,
   ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { TypedDocumentInput } from './MaskedInputs';
@@ -68,6 +69,10 @@ interface LoginScreenProps {
   onRequestPasswordRevocation: (
     payload: RevocationRequestSubmission,
   ) => RevocationSubmissionOutcome;
+  onImportInitialSnapshot?: (
+    fileName: string,
+    rawText: string,
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function LoginScreen({
@@ -80,8 +85,11 @@ export function LoginScreen({
   onLoginSuccess,
   onCompletePasswordReset,
   onRequestPasswordRevocation,
+  onImportInitialSnapshot,
 }: LoginScreenProps) {
   const isSetup = users.length === 0;
+  const setupImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [importingSnapshot, setImportingSnapshot] = useState(false);
 
   const [mode, setMode] = useState<AuthScreenMode>('login');
 
@@ -663,6 +671,55 @@ export function LoginScreen({
             >
               {isSetup ? 'Cadastrar Auditor Master e entrar' : 'Entrar'}
             </button>
+
+            {isSetup && onImportInitialSnapshot && (
+              <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-center space-y-2">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Migrando seus dados preenchidos para a Vercel? Importe o pacote completo antes de criar um novo acesso:
+                </p>
+                <button
+                  type="button"
+                  data-testid="setup-import-base-btn"
+                  disabled={importingSnapshot}
+                  onClick={() => setupImportInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-teal-600/35 bg-teal-50 dark:bg-teal-950/30 px-3.5 py-2 text-xs font-extrabold text-teal-800 dark:text-teal-200 hover:brightness-95 transition cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>
+                    {importingSnapshot
+                      ? 'Importando base completa...'
+                      : 'Importar base completa (.json)'}
+                  </span>
+                </button>
+                <input
+                  ref={setupImportInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={async (e: ChangeEvent<HTMLInputElement>) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setError('');
+                    setInfoNotice('');
+                    setImportingSnapshot(true);
+                    try {
+                      const rawText = await file.text();
+                      const res = await onImportInitialSnapshot(file.name, rawText);
+                      if (res.ok) {
+                        setInfoNotice(res.message);
+                      } else {
+                        setError(res.message);
+                      }
+                    } catch {
+                      setError('Não foi possível ler o arquivo de base selecionado.');
+                    } finally {
+                      setImportingSnapshot(false);
+                    }
+                  }}
+                />
+              </div>
+            )}
 
             {!isSetup && (
               <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-center">

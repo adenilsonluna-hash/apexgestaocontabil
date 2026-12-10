@@ -308,6 +308,8 @@ export const normalizeAppState = (raw: Partial<AppState> | null | undefined): Ap
     favoritePortalIds: Array.isArray(raw.favoritePortalIds) ? raw.favoritePortalIds : [],
     customPortals: Array.isArray(raw.customPortals) ? raw.customPortals : [],
     completedAgendaKeys: Array.isArray(raw.completedAgendaKeys) ? raw.completedAgendaKeys : [],
+    companyBalances: Array.isArray(raw.companyBalances) ? raw.companyBalances : [],
+    companyChecklists: Array.isArray(raw.companyChecklists) ? raw.companyChecklists : [],
     quotes: Array.isArray(raw.quotes)
       ? raw.quotes
       : hasLegacyContent
@@ -377,6 +379,9 @@ export const normalizeAppState = (raw: Partial<AppState> | null | undefined): Ap
     ...(raw.crmApex && typeof raw.crmApex === 'object' ? { crmApex: raw.crmApex } : {}),
     reportEmissionHistory: Array.isArray(raw.reportEmissionHistory)
       ? raw.reportEmissionHistory
+      : [],
+    passwordRevocationRequests: Array.isArray(raw.passwordRevocationRequests)
+      ? raw.passwordRevocationRequests
       : [],
     audit: Array.isArray(raw.audit) ? raw.audit : [],
     team: (() => {
@@ -724,6 +729,114 @@ export const deleteStoredBlob = async (aid: string): Promise<void> => {
   }
 };
 
+export interface ExportedBlobsBundle {
+  blobs: Record<string, string>;
+  exportedCount: number;
+  skippedCount: number;
+  totalBytes: number;
+}
+
+export const exportAllStoredBlobs = async (opts?: {
+  maxPerFileBytes?: number;
+  maxTotalBytes?: number;
+}): Promise<ExportedBlobsBundle> => {
+  const maxPerFileBytes = opts?.maxPerFileBytes ?? 1_500_000;
+  const maxTotalBytes = opts?.maxTotalBytes ?? 6_000_000;
+  const blobs: Record<string, string> = {};
+  let exportedCount = 0;
+  let skippedCount = 0;
+  let totalBytes = 0;
+
+  const collected = new Map<string, Blob>();
+  for (const [k, b] of MEMORY_BLOBS.entries()) {
+    if (k && b && b.size > 0) collected.set(k, b);
+  }
+
+  try {
+    const db = await openFilesDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key || '');
+        const val = cursor.value;
+        if (key && val instanceof Blob && val.size > 0 && !collected.has(key)) {
+          collected.set(key, val);
+        }
+        cursor.continue();
+      };
+      cursorReq.onerror = () => resolve();
+    });
+  } catch {
+    // IndexedDB unavailable in headless/private contexts; use in-memory blobs only
+  }
+
+  for (const [aid, blob] of collected.entries()) {
+    if (blob.size > maxPerFileBytes || totalBytes + blob.size > maxTotalBytes) {
+      skippedCount += 1;
+      continue;
+    }
+    try {
+      const dataUrl = await blobToDataUrl(blob);
+      if (dataUrl.startsWith('data:')) {
+        blobs[aid] = dataUrl;
+        exportedCount += 1;
+        totalBytes += blob.size;
+      } else {
+        skippedCount += 1;
+      }
+    } catch {
+      skippedCount += 1;
+    }
+  }
+
+  return { blobs, exportedCount, skippedCount, totalBytes };
+};
+
+export const restoreEmbeddedBlobs = async (
+  embeddedBlobs?: Record<string, string>,
+): Promise<number> => {
+  if (!embeddedBlobs || typeof embeddedBlobs !== 'object') return 0;
+  let restored = 0;
+  const entries = Object.entries(embeddedBlobs);
+  if (entries.length === 0) return 0;
+
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openFilesDb();
+  } catch {
+    db = null;
+  }
+
+  for (const [aid, dataUrl] of entries) {
+    if (!aid || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) continue;
+    const blob = dataUrlToBlob(dataUrl);
+    if (!blob || blob.size === 0) continue;
+    MEMORY_BLOBS.set(aid, blob);
+    if (db) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db!.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).put(blob, aid);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch {
+        // Keep in memory cache even if IDB quota exceeded
+      }
+    }
+    restored += 1;
+  }
+
+  return restored;
+};
+
 export const triggerDownload = async (filename: string, urlOrBlob: string | Blob): Promise<void> => {
   const safeName = sanitizeDownloadFilename(filename);
   let url = '';
@@ -787,18 +900,31 @@ export const triggerDownload = async (filename: string, urlOrBlob: string | Blob
 export interface BackupSummary {
   clients: number;
   entries: number;
+  receivablesCount: number;
+  payablesCount: number;
+  clientBillsCount: number;
+  totalReceivablesValue: number;
+  totalPayablesValue: number;
+  suppliers: number;
+  companyCustomers: number;
   contracts: number;
   documents: number;
   employees: number;
   payrolls: number;
+  journalEntries: number;
+  fiscalInvoices: number;
   teamMembers: number;
+  authUsersCount: number;
+  embeddedBlobsCount: number;
   exportedAt?: string;
+  snapshotId?: string;
 }
 
 export interface ParsedBackupResult {
   ok: true;
   state: AppState;
   authUsers?: LocalUser[];
+  embeddedBlobs?: Record<string, string>;
   summary: BackupSummary;
 }
 
@@ -807,15 +933,66 @@ export interface ParsedBackupError {
   error: string;
 }
 
-export const buildBackupJson = (state: AppState, authUsers?: LocalUser[]): string => {
+export const computeBackupSummary = (
+  normalized: AppState,
+  authUsers?: LocalUser[],
+  embeddedBlobs?: Record<string, string>,
+  meta?: { exportedAt?: string; snapshotId?: string },
+): BackupSummary => {
+  const bills = normalized.clientFinancialBills || [];
+  const ledgerReceivables = normalized.l.filter((item) => item.tipo === 'r');
+  const ledgerPayables = normalized.l.filter((item) => item.tipo === 'p');
+  const billReceivables = bills.filter((b) => b.tipo === 'receber');
+  const billPayables = bills.filter((b) => b.tipo === 'pagar');
+
+  const totalReceivablesValue =
+    ledgerReceivables.reduce((acc, item) => acc + (Number(item.valor) || 0), 0) +
+    billReceivables.reduce((acc, item) => acc + (Number(item.valor) || 0), 0);
+  const totalPayablesValue =
+    ledgerPayables.reduce((acc, item) => acc + (Number(item.valor) || 0), 0) +
+    billPayables.reduce((acc, item) => acc + (Number(item.valor) || 0), 0);
+
+  return {
+    clients: normalized.c.length,
+    entries: normalized.l.length,
+    receivablesCount: ledgerReceivables.length + billReceivables.length,
+    payablesCount: ledgerPayables.length + billPayables.length,
+    clientBillsCount: bills.length,
+    totalReceivablesValue,
+    totalPayablesValue,
+    suppliers: (normalized.suppliers || []).length,
+    companyCustomers: (normalized.companyCustomers || []).length,
+    contracts: normalized.m.length,
+    documents: normalized.d.length + (normalized.clientUploads || []).length,
+    employees: (normalized.hrEmployees || []).length,
+    payrolls: (normalized.hrPayrolls || []).length,
+    journalEntries:
+      (normalized.journalEntries || []).length + (normalized.bookkeepingEntries || []).length,
+    fiscalInvoices: (normalized.fiscalInvoices || []).length,
+    teamMembers: normalized.team.length,
+    authUsersCount: authUsers ? authUsers.length : 0,
+    embeddedBlobsCount: embeddedBlobs ? Object.keys(embeddedBlobs).length : 0,
+    exportedAt: meta?.exportedAt,
+    snapshotId: meta?.snapshotId,
+  };
+};
+
+export const buildBackupJson = (
+  state: AppState,
+  authUsers?: LocalUser[],
+  embeddedBlobs?: Record<string, string>,
+): string => {
   const payload = {
     ...state,
     _backupMeta: {
       app: 'APEX Gestão Inteligente',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
     },
     ...(authUsers && authUsers.length > 0 ? { _authUsers: authUsers } : {}),
+    ...(embeddedBlobs && Object.keys(embeddedBlobs).length > 0
+      ? { _embeddedBlobs: embeddedBlobs }
+      : {}),
   };
   return JSON.stringify(payload, null, 2);
 };
@@ -836,26 +1013,42 @@ export const parseBackupJson = (rawText: string): ParsedBackupResult | ParsedBac
       };
     }
     const normalized = normalizeAppState(parsed);
-    const authUsers = Array.isArray(parsed._authUsers) ? (parsed._authUsers as LocalUser[]) : undefined;
+    const authUsers = Array.isArray(parsed._authUsers)
+      ? ensureAuthUsersHaveUniqueCodes(parsed._authUsers as LocalUser[])
+      : undefined;
+    const embeddedBlobs =
+      parsed._embeddedBlobs && typeof parsed._embeddedBlobs === 'object' && !Array.isArray(parsed._embeddedBlobs)
+        ? Object.fromEntries(
+            Object.entries(parsed._embeddedBlobs as Record<string, unknown>).filter(
+              ([key, val]) =>
+                key !== '__proto__' &&
+                key !== 'constructor' &&
+                key !== 'prototype' &&
+                typeof val === 'string' &&
+                val.startsWith('data:'),
+            ),
+          ) as Record<string, string>
+        : undefined;
     const exportedAt =
-      parsed._backupMeta && typeof parsed._backupMeta.exportedAt === 'string'
-        ? parsed._backupMeta.exportedAt
+      parsed._vercelBase && typeof parsed._vercelBase.exportedAt === 'string'
+        ? parsed._vercelBase.exportedAt
+        : parsed._backupMeta && typeof parsed._backupMeta.exportedAt === 'string'
+          ? parsed._backupMeta.exportedAt
+          : undefined;
+    const snapshotId =
+      parsed._vercelBase && typeof parsed._vercelBase.snapshotId === 'string'
+        ? parsed._vercelBase.snapshotId
         : undefined;
 
     return {
       ok: true,
       state: normalized,
       authUsers,
-      summary: {
-        clients: normalized.c.length,
-        entries: normalized.l.length,
-        contracts: normalized.m.length,
-        documents: normalized.d.length,
-        employees: normalized.hrEmployees.length,
-        payrolls: (normalized.hrPayrolls || []).length,
-        teamMembers: normalized.team.length,
+      embeddedBlobs,
+      summary: computeBackupSummary(normalized, authUsers, embeddedBlobs, {
         exportedAt,
-      },
+        snapshotId,
+      }),
     };
   } catch {
     return {

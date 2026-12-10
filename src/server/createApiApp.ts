@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -2570,6 +2572,180 @@ export function createApiApp(): express.Express {
     }
 
     return res.status(200).json({ ok: true, verified: true });
+  });
+
+  // =========================================================================
+  // VERCEL / GITHUB BASE SNAPSHOT SYNC (public/apex-vercel-base.json)
+  // =========================================================================
+  const resolveVercelBaseFilePath = () =>
+    path.resolve(process.cwd(), 'public', 'apex-vercel-base.json');
+
+  app.get('/api/deploy/vercel-base-status', (_req, res) => {
+    const writable = !isServerlessRuntime();
+    const targetFile = resolveVercelBaseFilePath();
+    try {
+      if (!fs.existsSync(targetFile)) {
+        return res.status(200).json({
+          ok: true,
+          writable,
+          enabled: false,
+          snapshotId: null,
+          exportedAt: null,
+          label: null,
+          summary: null,
+        });
+      }
+      const raw = fs.readFileSync(targetFile, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const meta = (parsed._vercelBase || {}) as Record<string, unknown>;
+      const enabled = meta.enabled === true;
+      const clients = Array.isArray(parsed.c) ? parsed.c.length : 0;
+      const entries = Array.isArray(parsed.l) ? parsed.l.length : 0;
+      const bills = Array.isArray(parsed.clientFinancialBills)
+        ? (parsed.clientFinancialBills as Array<Record<string, unknown>>)
+        : [];
+      const payablesCount =
+        (Array.isArray(parsed.l)
+          ? (parsed.l as Array<Record<string, unknown>>).filter((x) => x.tipo === 'p').length
+          : 0) + bills.filter((b) => b.tipo === 'pagar').length;
+      const receivablesCount =
+        (Array.isArray(parsed.l)
+          ? (parsed.l as Array<Record<string, unknown>>).filter((x) => x.tipo === 'r').length
+          : 0) + bills.filter((b) => b.tipo === 'receber').length;
+      const contracts = Array.isArray(parsed.m) ? parsed.m.length : 0;
+      const documents =
+        (Array.isArray(parsed.d) ? parsed.d.length : 0) +
+        (Array.isArray(parsed.clientUploads) ? parsed.clientUploads.length : 0);
+      const authUsersCount = Array.isArray(parsed._authUsers) ? parsed._authUsers.length : 0;
+      const embeddedBlobsCount =
+        parsed._embeddedBlobs && typeof parsed._embeddedBlobs === 'object'
+          ? Object.keys(parsed._embeddedBlobs as Record<string, unknown>).length
+          : 0;
+
+      return res.status(200).json({
+        ok: true,
+        writable,
+        enabled,
+        snapshotId: typeof meta.snapshotId === 'string' && meta.snapshotId ? meta.snapshotId : null,
+        exportedAt: typeof meta.exportedAt === 'string' && meta.exportedAt ? meta.exportedAt : null,
+        label: typeof meta.label === 'string' && meta.label ? meta.label : null,
+        sizeBytes: Buffer.byteLength(raw, 'utf8'),
+        summary: enabled
+          ? {
+              clients,
+              entries,
+              payablesCount,
+              receivablesCount,
+              contracts,
+              documents,
+              authUsersCount,
+              embeddedBlobsCount,
+            }
+          : null,
+      });
+    } catch {
+      return res.status(200).json({
+        ok: true,
+        writable,
+        enabled: false,
+        snapshotId: null,
+        exportedAt: null,
+        label: null,
+        summary: null,
+      });
+    }
+  });
+
+  app.post('/api/deploy/write-vercel-base', (req, res) => {
+    if (isServerlessRuntime()) {
+      return res.status(403).json({
+        ok: false,
+        writable: false,
+        error:
+          'Em produção na Vercel o sistema de arquivos é somente leitura. Baixe o arquivo apex-vercel-base.json e envie para public/apex-vercel-base.json no GitHub.',
+      });
+    }
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada para gravar a base de deploy.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawSnapshotJson =
+      typeof body.snapshotJson === 'string' ? body.snapshotJson : '';
+    if (!rawSnapshotJson || rawSnapshotJson.length > 15_000_000) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Pacote de dados ausente ou excede o limite seguro de 15 MB para publicação no GitHub/Vercel.',
+      });
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      const candidate = JSON.parse(rawSnapshotJson);
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        return res.status(400).json({ ok: false, error: 'Estrutura JSON inválida.' });
+      }
+      parsed = candidate as Record<string, unknown>;
+    } catch {
+      return res.status(400).json({ ok: false, error: 'JSON malformado.' });
+    }
+
+    const meta = parsed._vercelBase as Record<string, unknown> | undefined;
+    if (
+      !meta ||
+      meta.enabled !== true ||
+      typeof meta.snapshotId !== 'string' ||
+      !meta.snapshotId.trim() ||
+      !Array.isArray(parsed.c) ||
+      !Array.isArray(parsed.l) ||
+      !Array.isArray(parsed.m)
+    ) {
+      return res.status(400).json({
+        ok: false,
+        error: 'O pacote precisa conter os dados válidos do APEX e metadados _vercelBase ativos.',
+      });
+    }
+
+    const stripUnsafeKeys = (val: unknown): unknown => {
+      if (val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(stripUnsafeKeys);
+      const cleanObj: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        cleanObj[k] = stripUnsafeKeys(v);
+      }
+      return cleanObj;
+    };
+
+    try {
+      const safeSerialized = JSON.stringify(stripUnsafeKeys(parsed), null, 2);
+      const targetFile = resolveVercelBaseFilePath();
+      const targetDir = path.dirname(targetFile);
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      const tempFile = `${targetFile}.tmp`;
+      fs.writeFileSync(tempFile, safeSerialized, 'utf8');
+      fs.renameSync(tempFile, targetFile);
+
+      return res.status(200).json({
+        ok: true,
+        writable: true,
+        path: 'public/apex-vercel-base.json',
+        snapshotId: meta.snapshotId,
+        exportedAt: meta.exportedAt || new Date().toISOString(),
+        sizeBytes: Buffer.byteLength(safeSerialized, 'utf8'),
+      });
+    } catch (err) {
+      console.error('Erro ao gravar public/apex-vercel-base.json:', err);
+      return res.status(500).json({
+        ok: false,
+        error: 'Não foi possível gravar o arquivo de base no projeto.',
+      });
+    }
   });
 
   return app;

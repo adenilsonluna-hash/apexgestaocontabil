@@ -1,0 +1,9 @@
+{
+  "_vercelBase": {
+    "enabled": false,
+    "snapshotId": "",
+    "exportedAt": "",
+    "replaceOlderBase": true,
+    "label": "Nenhuma base personalizada gravada ainda. Use Configurações -> Backup e Deploy Vercel para gravar os dados atuais do sistema antes de enviar ao GitHub/Vercel."
+  }
+}

@@ -91,6 +91,7 @@ import {
   markLocalStateUserEdited,
   parseBackupJson,
   ParsedBackupResult,
+  restoreEmbeddedBlobs,
   saveAppState,
   saveAuthUsers,
   saveTheme,
@@ -99,6 +100,17 @@ import {
   STATE_STORAGE_KEY,
   storeUploadedBlob,
 } from './utils/storage';
+import {
+  clearPreSyncRollbackBackup,
+  evaluateVercelBaseSync,
+  getAppliedVercelSnapshotMeta,
+  loadPreSyncRollbackBackup,
+  ParsedVercelSnapshotResult,
+  parseVercelSnapshotOrBackup,
+  savePreSyncRollbackBackup,
+  setAppliedVercelSnapshotMeta,
+  VERCEL_BASE_PUBLIC_PATH,
+} from './utils/vercelBaseSync';
 import { BrandLogo } from './components/BrandLogo';
 import { BrowserPushNotificationsPanel } from './components/BrowserPushNotificationsPanel';
 import { useConfirmAction } from './components/ConfirmDialogContext';
@@ -476,6 +488,137 @@ export default function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3800);
   }, []);
+
+  const applyFullDatabaseSnapshot = useCallback(
+    async (
+      parsed: ParsedVercelSnapshotResult,
+      opts: { sourceLabel: string; isAutoVercelSync?: boolean; skipRollbackSave?: boolean },
+    ) => {
+      if (!opts.skipRollbackSave) {
+        savePreSyncRollbackBackup(stateRef.current, authUsersRef.current);
+      }
+
+      const restoredBlobsCount = await restoreEmbeddedBlobs(parsed.embeddedBlobs);
+
+      const sessionKeyNow = getSessionUserKey();
+      const actorNow =
+        authUsersRef.current.find((u) => u.user === sessionKeyNow)?.nome || 'Sistema';
+      const nowIso = new Date().toISOString();
+      const hydrated = applyFinancialIntegrationToState(
+        ensureSelfOfficeClientInState({
+          ...parsed.state,
+          audit: [
+            ...(parsed.state.audit || []),
+            {
+              id: uid(),
+              q: actorNow,
+              a: `${opts.isAutoVercelSync ? 'Atualizou base automaticamente pela publicação Vercel' : 'Substituiu base completa'} (${opts.sourceLabel} · ${parsed.summary.clients} empresas, ${parsed.summary.receivablesCount} a receber, ${parsed.summary.payablesCount} a pagar${restoredBlobsCount > 0 ? `, ${restoredBlobsCount} anexo(s)` : ''})`,
+              t: Date.now(),
+            },
+          ].slice(-300),
+        }),
+      );
+
+      saveAppState(hydrated);
+      setLocalStateRestoredMeta(parsed.summary.exportedAt || nowIso);
+      setState(hydrated);
+
+      if (parsed.vercelMeta?.snapshotId) {
+        setAppliedVercelSnapshotMeta(parsed.vercelMeta.snapshotId, nowIso);
+      }
+
+      if (parsed.authUsers && parsed.authUsers.length > 0) {
+        saveAuthUsers(parsed.authUsers);
+        setAuthUsers(parsed.authUsers);
+        if (sessionKeyNow) {
+          const matchedUser = parsed.authUsers.find((u) => u.user === sessionKeyNow) || null;
+          if (!matchedUser) {
+            setSessionUserKey(null);
+            setCurrentUser(null);
+          } else {
+            setCurrentUser(matchedUser);
+          }
+        }
+      }
+
+      if (activeClientIdRef.current && !hydrated.c.some((c) => c.id === activeClientIdRef.current)) {
+        setActiveClientId('');
+      }
+      if (hydrated.c[0]?.id) {
+        setSelectedAreaClientId(hydrated.c[0].id);
+      }
+    },
+    [],
+  );
+
+  const handleRollbackPreSync = useCallback(() => {
+    const rollback = loadPreSyncRollbackBackup();
+    if (!rollback) {
+      notify('Nenhum backup anterior à substituição disponível neste navegador.');
+      return;
+    }
+    const hydrated = applyFinancialIntegrationToState(
+      ensureSelfOfficeClientInState(rollback.state),
+    );
+    saveAppState(hydrated);
+    setState(hydrated);
+    if (rollback.authUsers.length > 0) {
+      saveAuthUsers(rollback.authUsers);
+      setAuthUsers(rollback.authUsers);
+    }
+    clearPreSyncRollbackBackup();
+    notify(
+      `Base anterior restaurada (${rollback.summary.clients} empresas e ${rollback.summary.entries} lançamentos).`,
+      true,
+    );
+  }, [notify]);
+
+  // Automatically check /apex-vercel-base.json on startup so GitHub -> Vercel deploys replace older cached browser data
+  useEffect(() => {
+    let cancelled = false;
+    const syncPublishedVercelBase = async () => {
+      try {
+        const res = await fetch(`${VERCEL_BASE_PUBLIC_PATH}?t=${Date.now()}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const rawText = await res.text();
+        if (cancelled || !rawText.trim().startsWith('{')) return;
+        if (contentType.includes('text/html')) return;
+
+        const parsed = parseVercelSnapshotOrBackup(rawText);
+        if (!parsed.ok || !parsed.vercelMeta) return;
+
+        const applied = getAppliedVercelSnapshotMeta();
+        const decision = evaluateVercelBaseSync({
+          vercelMeta: parsed.vercelMeta,
+          appliedSnapshotId: applied.snapshotId,
+        });
+        if (!decision.shouldApply || cancelled) return;
+
+        await applyFullDatabaseSnapshot(parsed, {
+          sourceLabel: parsed.vercelMeta.label || parsed.vercelMeta.snapshotId,
+          isAutoVercelSync: true,
+        });
+
+        if (!cancelled) {
+          setToast({
+            msg: `Base atualizada automaticamente (${parsed.summary.clients} empresas, ${parsed.summary.receivablesCount} a receber e ${parsed.summary.payablesCount} a pagar).`,
+            isOk: true,
+          });
+          if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = window.setTimeout(() => setToast(null), 6500);
+        }
+      } catch {
+        // Offline or file absent — ignore silently
+      }
+    };
+    void syncPublishedVercelBase();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyFullDatabaseSnapshot]);
 
   // Register dedicated Notification Service Worker for background Push delivery
   useEffect(() => {
@@ -2013,6 +2156,17 @@ export default function App() {
           onLoginSuccess={handleLoginSuccess}
           onCompletePasswordReset={handleCompletePasswordReset}
           onRequestPasswordRevocation={handleRequestPasswordRevocation}
+          onImportInitialSnapshot={async (fileName, rawText) => {
+            const parsed = parseVercelSnapshotOrBackup(rawText);
+            if (!parsed.ok) {
+              return { ok: false, message: parsed.error };
+            }
+            await applyFullDatabaseSnapshot(parsed, { sourceLabel: fileName });
+            return {
+              ok: true,
+              message: `Base "${fileName}" importada com sucesso (${parsed.summary.clients} empresas, ${parsed.summary.receivablesCount} a receber, ${parsed.summary.payablesCount} a pagar). Entre com seu login e senha cadastrados.`,
+            };
+          }}
         />
         {toast && (
           <div
@@ -3840,9 +3994,22 @@ export default function App() {
                 const hydrated = applyFinancialIntegrationToState(
                   ensureSelfOfficeClientInState(next),
                 );
+                saveAppState(hydrated);
+                setLocalStateRestoredMeta();
                 setState(hydrated);
+                if (activeClientId && !hydrated.c.some((c) => c.id === activeClientId)) {
+                  setActiveClientId('');
+                }
                 if (hydrated.c[0]?.id) setSelectedAreaClientId(hydrated.c[0].id);
               }}
+              onImportFullSnapshot={async (parsed, sourceLabel) => {
+                await applyFullDatabaseSnapshot(parsed, { sourceLabel });
+                notify(
+                  `Base substituída com sucesso (${parsed.summary.clients} empresas, ${parsed.summary.receivablesCount} a receber e ${parsed.summary.payablesCount} a pagar)!`,
+                  true,
+                );
+              }}
+              onRollbackPreSync={handleRollbackPreSync}
               onSyncAuthUsers={handleSyncAuthUsers}
               onOpenDriveModal={(clientId) => setDriveModal({ open: true, clientId: clientId ?? null })}
               onDriveSignIn={handleGoogleDriveSignIn}
