@@ -1,5 +1,5 @@
-import type { AppState, StructuredAddress, TaxRegime } from '../types/apex.ts';
-import { formatCep } from './address.ts';
+import type { AppState, StructuredAddress, TaxRegime } from '../types/apex.js';
+import { formatCep } from './address.js';
 import {
   formatBrPhone,
   formatCnae,
@@ -10,7 +10,7 @@ import {
   onlyDigits,
   validateCnpj,
   validateCpf,
-} from './brDocuments.ts';
+} from './brDocuments.js';
 
 export interface RfbPartner {
   nome: string;

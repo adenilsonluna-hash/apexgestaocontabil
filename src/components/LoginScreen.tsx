@@ -72,6 +72,11 @@ import {
   resolveTwoFactorChallengeConfig,
 } from '../utils/authSecurity';
 import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
+import {
+  fetchAuthJsonWithTimeout,
+  formatAuthHttpError,
+  formatAuthRuntimeException,
+} from '../utils/authErrorMessages';
 import { BrandLogo } from './BrandLogo';
 
 export interface RevocationRequestSubmission {
@@ -152,6 +157,9 @@ const verifySaltedCredentials = async (
   salt: string,
   expectedHash: string,
 ): Promise<boolean> => {
+  if (!salt || !expectedHash || typeof salt !== 'string' || typeof expectedHash !== 'string') {
+    return false;
+  }
   const computed = await hashPassword(password, salt);
   return computed === expectedHash;
 };
@@ -433,6 +441,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         salt,
         h,
       });
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'password_save'));
     } finally {
       setLoading(false);
     }
@@ -555,52 +565,45 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       // Optional Two-Factor Authentication (2FA) when enabled on the user
       const twoFactorCfg = resolveTwoFactorChallengeConfig(found, linkedTeam);
       if (twoFactorCfg && twoFactorCfg.enabled && twoFactorCfg.destination) {
-        try {
-          const response = await fetch('/api/auth/recovery/dispatch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Requested-With': 'apex-ui',
-            },
-            body: JSON.stringify({
-              userId: found.id,
-              userName: linkedTeam?.nome || found.nome,
-              channel: twoFactorCfg.channel,
-              destination: twoFactorCfg.destination,
-              officeName: officeName || 'APEX Inteligência Empresarial',
-            }),
-          });
-          const data = (await response.json().catch(() => ({}))) as {
-            ok?: boolean;
-            challengeId?: string;
-            maskedDestination?: string;
-            error?: string;
-          };
-          if (!response.ok || !data.ok || !data.challengeId) {
-            setError(
-              data.error ||
-                'Não foi possível enviar o código de verificação em 2 etapas. Tente novamente ou contate o Administrador Master.',
-            );
-            return;
-          }
-          setTwoFactorUser(found);
-          setTwoFactorChallengeId(data.challengeId);
-          setTwoFactorChannel(twoFactorCfg.channel);
-          setTwoFactorDestination(data.maskedDestination || twoFactorCfg.maskedDestination);
-          setTwoFactorCode('');
-          setPassword('');
-          setMode('two_factor');
-          setInfoMsg(
-            `Código de verificação em 2 etapas enviado para ${data.maskedDestination || twoFactorCfg.maskedDestination}.`,
+        const res = await fetchAuthJsonWithTimeout<{
+          ok?: boolean;
+          challengeId?: string;
+          maskedDestination?: string;
+          error?: string;
+        }>(
+          '/api/auth/recovery/dispatch',
+          {
+            userId: found.id,
+            userName: linkedTeam?.nome || found.nome,
+            channel: twoFactorCfg.channel,
+            destination: twoFactorCfg.destination,
+            officeName: officeName || 'APEX Inteligência Empresarial',
+          },
+          'two_factor_dispatch',
+        );
+        if (!res.ok || !res.data.ok || !res.data.challengeId) {
+          setError(
+            res.errorMessage ||
+              formatAuthHttpError(res.status, res.data.error, 'two_factor_dispatch'),
           );
           return;
-        } catch {
-          setError('Falha ao iniciar a verificação em 2 etapas. Tente novamente.');
-          return;
         }
+        setTwoFactorUser(found);
+        setTwoFactorChallengeId(res.data.challengeId);
+        setTwoFactorChannel(twoFactorCfg.channel);
+        setTwoFactorDestination(res.data.maskedDestination || twoFactorCfg.maskedDestination);
+        setTwoFactorCode('');
+        setPassword('');
+        setMode('two_factor');
+        setInfoMsg(
+          `Código de verificação em 2 etapas enviado para ${res.data.maskedDestination || twoFactorCfg.maskedDestination}.`,
+        );
+        return;
       }
 
       onLoginSuccess(found);
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'login'));
     } finally {
       setLoading(false);
     }
@@ -620,21 +623,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/recovery/verify', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
-        body: JSON.stringify({
+      const res = await fetchAuthJsonWithTimeout<{ ok?: boolean; error?: string }>(
+        '/api/auth/recovery/verify',
+        {
           challengeId: twoFactorChallengeId,
           userId: twoFactorUser.id,
           code: cleanCode,
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-      if (!response.ok || !data.ok) {
-        setError(data.error || 'Código 2FA inválido ou expirado.');
+        },
+        'two_factor_verify',
+      );
+      if (!res.ok || !res.data.ok) {
+        setError(
+          res.errorMessage ||
+            res.data.error ||
+            'Código de verificação em 2 etapas inválido ou expirado.',
+        );
         return;
       }
       const verifiedUser = twoFactorUser;
@@ -642,8 +645,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setTwoFactorChallengeId('');
       setTwoFactorCode('');
       onLoginSuccess(verifiedUser);
-    } catch {
-      setError('Não foi possível validar o código 2FA. Tente novamente.');
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'two_factor_verify'));
     } finally {
       setLoading(false);
     }
@@ -719,6 +722,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         cpf: validation.data.cpfFormatted,
         companyName: validation.data.empresaInformada,
       });
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'login'));
     } finally {
       setLoading(false);
     }
@@ -791,21 +796,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setFirstAccessMasterMode(false);
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/first-access/send-code', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
-        body: JSON.stringify({
-          userId: firstAccessUser.id,
-          userName: firstAccessUser.nome,
-          channel: selectedOpt.channel,
-          destination: selectedOpt.destination,
-          officeName: officeName || 'APEX Inteligência Empresarial',
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
+      const res = await fetchAuthJsonWithTimeout<{
         ok?: boolean;
         delivered?: boolean;
         deliveryStatus?: 'sent' | 'provider_unconfigured' | 'failed';
@@ -815,20 +806,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         retryAfterSec?: number;
         challengeToken?: string;
         error?: string;
-      };
+      }>(
+        '/api/auth/first-access/send-code',
+        {
+          userId: firstAccessUser.id,
+          userName: firstAccessUser.nome,
+          channel: selectedOpt.channel,
+          destination: selectedOpt.destination,
+          officeName: officeName || 'APEX Inteligência Empresarial',
+        },
+        'first_access_send',
+      );
+      const data = res.data;
 
-      if (!response.ok || !data.ok) {
+      if (!res.ok || !data.ok) {
         if (data.retryAfterSec) {
           setFirstAccessCooldownByChannel((prev) => ({
             ...prev,
             [selectedOpt.channel]: data.retryAfterSec || 0,
           }));
         }
-        const fallbackErr =
-          response.status === 404
-            ? 'O serviço de envio de códigos (/api/auth/first-access/send-code) não respondeu nesta publicação (HTTP 404). Republique a versão atual na Vercel ou utilize o código do Auditor Master.'
-            : `Não foi possível enviar o código de verificação (HTTP ${response.status}). Tente o outro canal ou utilize o código do Auditor Master.`;
-        setError(data.error || fallbackErr);
+        setError(
+          res.errorMessage ||
+            formatAuthHttpError(res.status, data.error, 'first_access_send'),
+        );
         return;
       }
 
@@ -856,8 +857,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           maskedDestination: data.maskedDestination || selectedOpt.maskedDestination,
         });
       }
-    } catch {
-      setError('Falha de comunicação ao solicitar envio do código de verificação.');
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'first_access_send'));
     } finally {
       setLoading(false);
     }
@@ -886,13 +887,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/first-access/verify-code', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
-        body: JSON.stringify({
+      const res = await fetchAuthJsonWithTimeout<{
+        ok?: boolean;
+        verified?: boolean;
+        verificationProof?: string;
+        verifiedAtIso?: string;
+        locked?: boolean;
+        error?: string;
+      }>(
+        '/api/auth/first-access/verify-code',
+        {
           userId: firstAccessUser.id,
           channel: usingMasterCode ? 'master_assisted' : selectedOpt!.channel,
           destination: usingMasterCode ? 'master_assisted' : selectedOpt!.destination,
@@ -900,23 +904,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             ? latestUser.firstAccessMasterToken || ''
             : firstAccessChallengeToken,
           code: cleanCode,
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
-        ok?: boolean;
-        verified?: boolean;
-        verificationProof?: string;
-        verifiedAtIso?: string;
-        locked?: boolean;
-        error?: string;
-      };
+        },
+        'first_access_verify',
+      );
+      const data = res.data;
 
-      if (!response.ok || !data.ok || !data.verified || !data.verificationProof) {
+      if (!res.ok || !data.ok || !data.verified || !data.verificationProof) {
         if (data.locked) {
           setFirstAccessChallengeToken('');
           setFirstAccessCode('');
         }
-        setError(data.error || 'Código inválido ou expirado.');
+        setError(
+          res.errorMessage ||
+            data.error ||
+            'Código inválido ou expirado. Verifique os 6 dígitos e tente novamente.',
+        );
         return;
       }
 
@@ -926,8 +928,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setInfoMsg(
         'Identidade confirmada com sucesso! Agora crie sua nova senha pessoal para liberar o Portal do Cliente.',
       );
-    } catch {
-      setError('Não foi possível validar o código de verificação. Tente novamente.');
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'first_access_verify'));
     } finally {
       setLoading(false);
     }
@@ -974,6 +976,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setFirstAccessNewPassword('');
       setFirstAccessConfirmPassword('');
       onLoginSuccess(updatedUser);
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'password_save'));
     } finally {
       setLoading(false);
     }
@@ -1002,6 +1006,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       onCompletePasswordReset(forcedUser.id, creds, { source: 'forced_change' });
       setForcedUser(null);
       onLoginSuccess(updatedUser);
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'password_save'));
     } finally {
       setLoading(false);
     }
@@ -1064,37 +1070,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/recovery/dispatch', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
-        body: JSON.stringify({
-          userId: recoveryProfile.authUser.id,
-          userName: recoveryProfile.teamMember?.nome || recoveryProfile.authUser.nome,
-          channel: recoveryChannel,
-          destination:
-            recoveryChannel === 'email' ? recoveryProfile.email : recoveryProfile.phone,
-          officeName: officeName || 'APEX Inteligência Empresarial',
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
+      const res = await fetchAuthJsonWithTimeout<{
         ok?: boolean;
         challengeId?: string;
         maskedDestination?: string;
         message?: string;
         error?: string;
         requiresMasterRevocation?: boolean;
-      };
+      }>(
+        '/api/auth/recovery/dispatch',
+        {
+          userId: recoveryProfile.authUser.id,
+          userName: recoveryProfile.teamMember?.nome || recoveryProfile.authUser.nome,
+          channel: recoveryChannel,
+          destination:
+            recoveryChannel === 'email' ? recoveryProfile.email : recoveryProfile.phone,
+          officeName: officeName || 'APEX Inteligência Empresarial',
+        },
+        'recovery_dispatch',
+      );
+      const data = res.data;
 
-      if (!response.ok || !data.ok || !data.challengeId) {
-        if (data.requiresMasterRevocation) {
+      if (!res.ok || !data.ok || !data.challengeId) {
+        if (data.requiresMasterRevocation || res.status >= 500 || res.networkError || res.timedOut) {
           setRecoveryDispatchUnavailable(true);
         }
         setError(
-          data.error ||
-            'Não foi possível enviar o código pelo canal selecionado. Solicite a revogação de senha ao Auditor Master.',
+          res.errorMessage ||
+            formatAuthHttpError(res.status, data.error, 'recovery_dispatch'),
         );
         return;
       }
@@ -1113,11 +1116,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setRecoveryNewPassword('');
       setRecoveryConfirmPassword('');
       setRecoveryStep('verify');
-    } catch {
+    } catch (err) {
       setRecoveryDispatchUnavailable(true);
-      setError(
-        'Não foi possível conectar ao serviço de envio de código. Caso necessário, solicite a revogação de senha ao Auditor Master.',
-      );
+      setError(formatAuthRuntimeException(err, 'recovery_dispatch'));
     } finally {
       setLoading(false);
     }
@@ -1148,25 +1149,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      const response = await fetch('/api/auth/recovery/verify', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'apex-ui',
-        },
-        body: JSON.stringify({
+      const res = await fetchAuthJsonWithTimeout<{
+        ok?: boolean;
+        error?: string;
+      }>(
+        '/api/auth/recovery/verify',
+        {
           challengeId: recoveryChallengeId,
           userId: recoveryProfile.authUser.id,
           code: cleanCode,
-        }),
-      });
-      const data = (await response.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-      };
+        },
+        'recovery_verify',
+      );
+      const data = res.data;
 
-      if (!response.ok || !data.ok) {
-        setError(data.error || 'Código inválido ou expirado.');
+      if (!res.ok || !data.ok) {
+        setError(res.errorMessage || data.error || 'Código inválido ou expirado.');
         return;
       }
 
@@ -1178,8 +1176,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setLoginIdentifier(recoveryProfile.authUser.user);
       setPassword('');
       setRecoveryStep('done');
-    } catch {
-      setError('Falha ao validar o código de recuperação. Tente novamente.');
+    } catch (err) {
+      setError(formatAuthRuntimeException(err, 'recovery_verify'));
     } finally {
       setLoading(false);
     }

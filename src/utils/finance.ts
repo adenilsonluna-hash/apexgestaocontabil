@@ -13,30 +13,30 @@ import {
   RecurringTask,
   StaffPermissions,
   UserRole,
-} from '../types/apex';
-import { isDocumentVisibleToClient } from './governancePermissions';
-import { createDefaultAccountantSeed } from './accountants';
+} from '../types/apex.js';
+import { isDocumentVisibleToClient } from './governancePermissions.js';
+import { createDefaultAccountantSeed } from './accountants.js';
 import {
   createSeededJournalEntries,
   DEFAULT_CHART_OF_ACCOUNTS,
-} from './accounting';
-import { DEFAULT_APEX_LOGO_PATH, DEFAULT_APEX_SLOGAN, DEFAULT_APEX_TITLE } from './brandMedia';
-import { createSeedNotificationHistory } from './alertReminders';
-import { createSeedAuditEvents } from './auditAnalytics';
-import { DEFAULT_PDF_FOOTER } from './pdfFooter';
+} from './accounting.js';
+import { DEFAULT_APEX_LOGO_PATH, DEFAULT_APEX_SLOGAN, DEFAULT_APEX_TITLE } from './brandMedia.js';
+import { createSeedNotificationHistory } from './alertReminders.js';
+import { createSeedAuditEvents } from './auditAnalytics.js';
+import { DEFAULT_PDF_FOOTER } from './pdfFooter.js';
 import {
   buildContractDocument,
   createDefaultContractFormData,
-} from './contractTemplates';
-import { createSeededQuotes } from './quotes';
-import { buildSelfOfficeClientFromProvider, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
-import { isIntercompanyEntry } from './intercompany';
+} from './contractTemplates.js';
+import { createSeededQuotes } from './quotes.js';
+import { buildSelfOfficeClientFromProvider, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient.js';
+import { isIntercompanyEntry } from './intercompany.js';
 import {
   createSampleFiscalXmlFiles,
   parseFiscalXmlContent,
-} from './fiscalXml';
-import { createSeededRadarConsumptionLogs } from './radarNiches';
-import { buildDefaultDemoCompanyCustomers } from './companyCustomers';
+} from './fiscalXml.js';
+import { createSeededRadarConsumptionLogs } from './radarNiches.js';
+import { buildDefaultDemoCompanyCustomers } from './companyCustomers.js';
 import {
   dueDate,
   formatDate,
@@ -47,7 +47,7 @@ import {
   offsetIso,
   todayIso,
   uid,
-} from './format';
+} from './format.js';
 
 export const ROLE_LEVELS: Record<UserRole, number> = {
   comum: 0,

@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DeliveryAttemptRecord } from '../types/apex';
-import { sendWhatsappTextMessage } from './whatsappQrService.ts';
+import type { DeliveryAttemptRecord } from '../types/apex.js';
+import { isServerlessRuntime } from './runtimePaths.js';
 
 export type FirstAccessChannel = 'email' | 'sms' | 'master_assisted';
 export type DeliveryStatus = 'sent' | 'provider_unconfigured' | 'failed';
@@ -1105,25 +1105,30 @@ export const sendSmsViaConfiguredProvider = async (opts: {
   }
 
   // Try the office's real paired WhatsApp bridge when SMS gateway (Twilio/Webhook) is not configured
-  try {
-    const waSender = opts.whatsappSender || sendWhatsappTextMessage;
-    const digitsOnly = e164.replace(/\D+/g, '');
-    const waRes = await waSender(digitsOnly, opts.message);
-    if (waRes.ok) {
-      const detail = `Código enviado para o celular/WhatsApp cadastrado (${masked}).`;
-      const record = recordDeliveryAttempt({
-        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
-        emIso: new Date().toISOString(),
-        canal: 'sms',
-        destinoMascarado: masked,
-        status: 'sent',
-        provider: 'whatsapp',
-        detalhe: detail,
-      });
-      return { delivered: true, status: 'sent', provider: 'whatsapp', detail, record };
+  // (skipped in stateless serverless runtimes unless an explicit whatsappSender is injected)
+  if (opts.whatsappSender || !isServerlessRuntime(process.env)) {
+    try {
+      const waSender =
+        opts.whatsappSender ||
+        (await import('./whatsappQrService.js')).sendWhatsappTextMessage;
+      const digitsOnly = e164.replace(/\D+/g, '');
+      const waRes = await waSender(digitsOnly, opts.message);
+      if (waRes.ok) {
+        const detail = `Código enviado para o celular/WhatsApp cadastrado (${masked}).`;
+        const record = recordDeliveryAttempt({
+          id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+          emIso: new Date().toISOString(),
+          canal: 'sms',
+          destinoMascarado: masked,
+          status: 'sent',
+          provider: 'whatsapp',
+          detalhe: detail,
+        });
+        return { delivered: true, status: 'sent', provider: 'whatsapp', detail, record };
+      }
+    } catch {
+      // WhatsApp not connected in this runtime — report honest provider_unconfigured below
     }
-  } catch {
-    // WhatsApp not connected in this runtime — report honest provider_unconfigured below
   }
 
   const safeProviderLabel: AllowedProviderId = configuredProvider || 'sms';

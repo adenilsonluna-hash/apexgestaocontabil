@@ -7,9 +7,9 @@ import {
   CompanyCustomerPersonType,
   CompanyCustomerStatus,
   LedgerEntry,
-} from '../types/apex';
-import { formatStructuredAddress } from './address';
-import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
+} from '../types/apex.js';
+import { formatStructuredAddress } from './address.js';
+import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient.js';
 
 export const COMPANY_CUSTOMER_CATEGORIES: Array<{
   value: CompanyCustomerCategory;

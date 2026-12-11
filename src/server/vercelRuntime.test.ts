@@ -168,3 +168,145 @@ test('Vercel serverless handler serves Express routes directly and via /api/inde
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('api/index.ts transitive import graph compiles per-file to strict Node ESM and serves first-access SMS & Email routes under VERCEL=1 without HTTP 500', async () => {
+  const fs = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const projectRoot = process.cwd();
+
+  const visited = new Set<string>();
+  const reachableFiles: string[] = [];
+  const invalidRelativeImports: string[] = [];
+
+  const resolveTsTarget = (fromFile: string, spec: string): string | null => {
+    const dir = path.dirname(fromFile);
+    const raw = path.resolve(dir, spec);
+    const candidates = [
+      raw,
+      raw.replace(/\.js$/, '.ts'),
+      `${raw}.ts`,
+      path.join(raw, 'index.ts'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const walk = (filePath: string) => {
+    const abs = path.resolve(filePath);
+    if (visited.has(abs)) return;
+    visited.add(abs);
+    reachableFiles.push(path.relative(projectRoot, abs));
+    const content = fs.readFileSync(abs, 'utf8');
+    const re = /(?:from\s+|import\s*\(\s*)(['"])(\.\.?\/[^'"]+)\1/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(content))) {
+      const spec = match[2];
+      const target = resolveTsTarget(abs, spec);
+      if (target && target.endsWith('.ts')) {
+        if (!spec.endsWith('.js')) {
+          invalidRelativeImports.push(`${path.relative(projectRoot, abs)} -> ${spec}`);
+        }
+        walk(target);
+      }
+    }
+  };
+
+  walk(path.join(projectRoot, 'api/index.ts'));
+  assert.deepEqual(
+    invalidRelativeImports,
+    [],
+    `All relative imports reachable from api/index.ts must use .js specifiers for Vercel Node ESM: ${invalidRelativeImports.join(', ')}`,
+  );
+
+  const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-vercel-esm-'));
+  try {
+    const esbuildBin = path.join(projectRoot, 'node_modules', '.bin', 'esbuild');
+    execFileSync(
+      esbuildBin,
+      [
+        ...reachableFiles,
+        `--outdir=${tmpOutDir}`,
+        '--outbase=.',
+        '--platform=node',
+        '--format=esm',
+        '--target=node20',
+      ],
+      { cwd: projectRoot, stdio: 'pipe' },
+    );
+    fs.writeFileSync(path.join(tmpOutDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    fs.symlinkSync(path.join(projectRoot, 'node_modules'), path.join(tmpOutDir, 'node_modules'));
+
+    const probeScript = `
+      process.env.VERCEL = '1';
+      process.env.VERCEL_ENV = 'production';
+      import http from 'node:http';
+      const { default: handler } = await import(${JSON.stringify(path.join(tmpOutDir, 'api/index.js'))});
+      const server = http.createServer((req, res) => handler(req, res));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      try {
+        const healthRes = await fetch('http://127.0.0.1:' + port + '/api/index?__apex_api_path=health');
+        const statusRes = await fetch('http://127.0.0.1:' + port + '/api/index?__apex_api_path=auth/verification/status');
+        const smsRes = await fetch('http://127.0.0.1:' + port + '/api/index?__apex_api_path=auth/first-access/send-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'apex-ui' },
+          body: JSON.stringify({
+            userId: 'u-esm-sms',
+            userName: 'Nauara Sousa de Lima',
+            channel: 'sms',
+            destination: '68999990092',
+          }),
+        });
+        const emailRes = await fetch('http://127.0.0.1:' + port + '/api/index?__apex_api_path=auth/first-access/send-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'apex-ui' },
+          body: JSON.stringify({
+            userId: 'u-esm-email',
+            userName: 'Nauara Sousa de Lima',
+            channel: 'email',
+            destination: 'admin@empresa.com.br',
+          }),
+        });
+        console.log(JSON.stringify({
+          healthStatus: healthRes.status,
+          statusStatus: statusRes.status,
+          smsStatus: smsRes.status,
+          smsBody: await smsRes.json(),
+          emailStatus: emailRes.status,
+          emailBody: await emailRes.json(),
+        }));
+      } finally {
+        await new Promise((resolve) => server.close(() => resolve()));
+      }
+    `;
+
+    const rawOut = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      cwd: tmpOutDir,
+      encoding: 'utf8',
+    }).trim();
+    const parsed = JSON.parse(rawOut) as {
+      healthStatus: number;
+      statusStatus: number;
+      smsStatus: number;
+      smsBody: { ok: boolean; maskedDestination: string; deliveryStatus: string };
+      emailStatus: number;
+      emailBody: { ok: boolean; maskedDestination: string; deliveryStatus: string };
+    };
+    assert.equal(parsed.healthStatus, 200);
+    assert.equal(parsed.statusStatus, 200);
+    assert.equal(parsed.smsStatus, 200);
+    assert.equal(parsed.smsBody.ok, true);
+    assert.ok(parsed.smsBody.maskedDestination.includes('0092'));
+    assert.ok(parsed.smsBody.deliveryStatus.length > 0);
+    assert.equal(parsed.emailStatus, 200);
+    assert.equal(parsed.emailBody.ok, true);
+    assert.ok(parsed.emailBody.maskedDestination.includes('@empresa.com.br'));
+    assert.ok(parsed.emailBody.deliveryStatus.length > 0);
+  } finally {
+    fs.rmSync(tmpOutDir, { recursive: true, force: true });
+  }
+});

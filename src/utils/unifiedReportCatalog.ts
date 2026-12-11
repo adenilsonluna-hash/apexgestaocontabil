@@ -14,7 +14,11 @@ import {
   calculateTrialBalance,
 } from './accounting';
 import { resolveCompanyCustomersForCompany, getCompanyCustomerCategoryLabel, COMPANY_CUSTOMER_STATUS_META } from './companyCustomers';
-import { isolatePortalAppState, scopeAppStateToClient } from './companyScope';
+import {
+  filterOfficeOwnedLedgerEntries,
+  isolatePortalAppState,
+  scopeAppStateToClient,
+} from './companyScope';
 import { getClientName, getEntryRemainingAmount } from './finance';
 import { formatDate, todayIso, uid } from './format';
 import { TAX_REGIME_LABELS } from './regimeObligations';
@@ -602,12 +606,17 @@ export function buildUnifiedReportSpec(input: BuildUnifiedReportInput): {
           : 'escritorio_em_nome_cliente'
         : 'escritorio_interno';
 
-  // Build isolated read-only state view
+  // Build isolated read-only state view (office reports strictly exclude external client payables/receivables)
   const workingState: AppState = isClientPortalContext
     ? isolatePortalAppState(input.state, targetClient?.id || '')
     : targetClient && !useConsolidated
       ? scopeAppStateToClient(input.state, targetClient.id)
-      : input.state;
+      : {
+          ...input.state,
+          l: filterOfficeOwnedLedgerEntries(input.state.l, input.state.c, {
+            includeIntercompany: false,
+          }),
+        };
 
   const identity = resolveReportIdentity({
     context: effectiveContext,

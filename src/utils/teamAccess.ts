@@ -7,9 +7,9 @@ import {
   SystemModuleKey,
   TeamMember,
   UserRole,
-} from '../types/apex';
-import { DEFAULT_STAFF_PERMISSIONS, resolveStaffPermissions } from './finance';
-import { SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
+} from '../types/apex.js';
+import { DEFAULT_STAFF_PERMISSIONS, resolveStaffPermissions } from './finance.js';
+import { SELF_OFFICE_CLIENT_ID } from './selfOfficeClient.js';
 
 export type ModuleGroupId = 'gestao' | 'financeiro' | 'tecnico' | 'governanca';
 

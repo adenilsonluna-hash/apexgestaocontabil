@@ -10,6 +10,10 @@ import {
 import { findSelfOfficeClient, isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
 import { isIntercompanyEntry } from './intercompany';
 import {
+  isLedgerEntryOwnedByOffice,
+  resolveLedgerEntryOwnerCompanyId,
+} from './companyScope';
+import {
   applyEntrySettlement,
   getEntryPaidAmount,
   getEntryRealizedEntries,
@@ -231,14 +235,24 @@ export function syncFinancialIntegration(
 
     // Link unowned office payables directly to APEX (`apex-proprio`) for consolidated traceability
     if (next.tipo === 'p' && !String(next.cli || '').trim() && selfOfficeClient) {
-      next = { ...next, cli: selfOfficeClient.id };
+      next = { ...next, cli: selfOfficeClient.id, ownerCompanyId: selfOfficeClient.id };
       ledgerChanged = true;
       recoveredLegacyCount += 1;
+    }
+
+    // Safely backfill canonical ownerCompanyId without altering historical amounts, dates, or settlements
+    if (!String(next.ownerCompanyId || '').trim()) {
+      const resolvedOwner = resolveLedgerEntryOwnerCompanyId(next, clients);
+      if (resolvedOwner) {
+        next = { ...next, ownerCompanyId: resolvedOwner };
+        ledgerChanged = true;
+      }
     }
 
     const effectiveCli = String(next.cli || '').trim();
     const isApexReceivable =
       next.tipo === 'r' &&
+      isLedgerEntryOwnedByOffice(next, clients) &&
       Boolean(effectiveCli) &&
       (effectiveCli === selfOfficeId || isSelfOfficeClient(clientsById.get(effectiveCli)));
 
@@ -313,6 +327,7 @@ export function syncFinancialIntegration(
         valor: roundCurrency(val),
         venc: vencIso,
         pago: null,
+        ownerCompanyId: selfOfficeId,
         cli: contract.cli,
         mid: contract.id,
         categoria: 'Honorários Contábeis',
@@ -508,6 +523,7 @@ export function syncFinancialIntegration(
           valor: val,
           venc: bill.vencimento,
           pago: null,
+          ownerCompanyId: selfOfficeClient.id,
           cli: expectedCli,
           forn: expectedForn,
           ...(expectedAvulso ? { avulsoPagador: expectedAvulso } : {}),
@@ -615,6 +631,8 @@ export function syncFinancialIntegration(
           continue;
         }
       }
+
+      if (!isLedgerEntryOwnedByOffice(entry, clients)) continue;
 
       const realized = getEntryRealizedEntries(entry);
       if (realized.length === 0) continue;
@@ -739,10 +757,11 @@ export function syncFinancialIntegration(
       // Never mirror back an entry that already came FROM APEX's Portal (`pb-led-*`)
       if (entry.id.startsWith(SYNCED_PORTAL_BILL_LEDGER_PREFIX)) continue;
 
+      if (!isLedgerEntryOwnedByOffice(entry, clients)) continue;
+
       const isOfficeExternalReceivable =
         entry.tipo === 'r' && !isIntercompanyEntry(entry, clients);
-      const isApexPayable =
-        entry.tipo === 'p' && (entry.cli === selfOfficeClient.id || !entry.cli);
+      const isApexPayable = entry.tipo === 'p';
 
       if (!isOfficeExternalReceivable && !isApexPayable) continue;
 

@@ -7,7 +7,7 @@ import {
   InformationVisibility,
   PortalPermissions,
   ReviewConferenceStatus,
-} from '../types/apex';
+} from '../types/apex.js';
 
 export interface ClientModuleMeta {
   key: ClientModuleKey;

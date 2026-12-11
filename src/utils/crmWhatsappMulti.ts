@@ -9,8 +9,8 @@ import type {
   CrmWhatsappLineCategory,
   CrmWhatsappLineConnectionStatus,
   CrmWhatsappLineRole,
-} from '../types/crmApex';
-import { uid } from './format';
+} from '../types/crmApex.js';
+import { uid } from './format.js';
 
 export const FLOW_ROUTING_MODE_META: Record<
   CrmFlowRoutingMode,

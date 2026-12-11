@@ -4,7 +4,7 @@ import type {
   VoiceFormContext,
   VoiceInterpretApiResponse,
   VoiceTurnMemory,
-} from '../types/voiceForm';
+} from '../types/voiceForm.js';
 
 const MODEL_INTERPRET_PRIMARY = 'gemini-4-hydrogen';
 const MODEL_INTERPRET_FALLBACK = 'gemini-3.1-flash-lite';

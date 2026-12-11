@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import QRCode from 'qrcode';
-import { resolveServerDataDir } from './runtimePaths.ts';
-import { isBlockedInternalHostname } from './urlSafety.ts';
+import { resolveServerDataDir } from './runtimePaths.js';
+import { isBlockedInternalHostname } from './urlSafety.js';
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -12,7 +12,7 @@ import makeWASocket, {
 import {
   buildBrazilianPhoneVariants,
   canonicalPhoneMatchKey,
-} from '../utils/crmContactsSync';
+} from '../utils/crmContactsSync.js';
 
 export type WhatsappBridgeStatus =
   | 'disconnected'

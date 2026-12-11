@@ -1,19 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { desc, eq } from 'drizzle-orm';
-import { resolveServerDataDir } from './runtimePaths.ts';
+import { resolveServerDataDir } from './runtimePaths.js';
 import {
   ClientActionKey,
   ClientGranularPermissions,
   ClientModuleKey,
   ClientStatus,
-} from '../types/apex';
+} from '../types/apex.js';
 import {
   CLIENT_ACTION_LIST,
   CLIENT_MODULE_LIST,
-} from '../utils/governancePermissions';
-import { db } from '../db/index';
-import { companyAccessPolicies, governanceAuditLogs } from '../db/schema';
+} from '../utils/governancePermissions.js';
+import { db } from '../db/index.js';
+import { companyAccessPolicies, governanceAuditLogs } from '../db/schema.js';
 
 export interface StoredCompanyAccessPolicy {
   clientId: string;

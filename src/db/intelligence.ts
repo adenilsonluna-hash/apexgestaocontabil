@@ -1,9 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { desc, eq, sql } from 'drizzle-orm';
-import { db } from './index.ts';
-import { intelligenceItems, intelligenceSyncRuns } from './schema.ts';
-import { resolveServerDataDir } from '../server/runtimePaths.ts';
+import { db } from './index.js';
+import { intelligenceItems, intelligenceSyncRuns } from './schema.js';
+import { resolveServerDataDir } from '../server/runtimePaths.js';
 import {
   type CuratedIntelligenceItem,
   deduplicateIntelligenceItems,
@@ -14,11 +14,11 @@ import {
   type IntelligenceSyncSummary,
   matchesFilterCategory,
   normalizeContentUrl,
-} from '../server/intelligenceClassifier.ts';
+} from '../server/intelligenceClassifier.js';
 import {
   buildIntelligenceStatsSummary,
   type IntelligenceStatsSummary,
-} from '../utils/intelligenceStats.ts';
+} from '../utils/intelligenceStats.js';
 
 interface LocalCachePayload {
   items: CuratedIntelligenceItem[];

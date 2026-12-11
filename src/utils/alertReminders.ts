@@ -8,14 +8,14 @@ import {
   ClientNotificationLogItem,
   MonthlyPendingEmailLogItem,
   ProviderConfig,
-} from '../types/apex';
-import { onlyDigits } from './brDocuments';
-import { brl, formatDate, monthLabel } from './format';
+} from '../types/apex.js';
+import { onlyDigits } from './brDocuments.js';
+import { brl, formatDate, monthLabel } from './format.js';
 import {
   clampToleranceDays,
   DEFAULT_TAX_TOLERANCE_DAYS,
   evaluateClientTaxReminders,
-} from './taxReminders';
+} from './taxReminders.js';
 
 export const MIN_CUSTOM_ALERT_DAYS = 0;
 export const MAX_CUSTOM_ALERT_DAYS = 60;

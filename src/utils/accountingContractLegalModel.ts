@@ -1,4 +1,4 @@
-import { brl, formatDate, todayIso } from './format';
+import { brl, formatDate, todayIso } from './format.js';
 
 export interface StandardizedContractClause {
   numero: string;

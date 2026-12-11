@@ -3,9 +3,9 @@ import {
   RecurringTask,
   RecurringTaskCategory,
   RecurringTaskFrequency,
-} from '../types/apex';
-import { daysBetween } from './finance';
-import { dueDate, formatDate, iso, todayIso } from './format';
+} from '../types/apex.js';
+import { daysBetween } from './finance.js';
+import { dueDate, formatDate, iso, todayIso } from './format.js';
 
 export const RECURRING_CATEGORY_LABELS: Record<RecurringTaskCategory, string> = {
   folha: 'Folha / Pessoal',

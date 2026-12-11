@@ -2,7 +2,7 @@ import {
   Client,
   RadarConsumptionEvent,
   RadarNicheDefinition,
-} from '../types/apex';
+} from '../types/apex.js';
 
 export const RADAR_NICHE_PALETTE: string[] = [
   '#0F766E', // Teal executivo

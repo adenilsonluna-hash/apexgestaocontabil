@@ -62,7 +62,11 @@ import {
   isLedgerEntryInCompanyScope,
   requireCompanyScopedLedgerEntries,
 } from '../utils/companyScope';
-import { findSelfOfficeClient, isSelfOfficeClient } from '../utils/selfOfficeClient';
+import {
+  findSelfOfficeClient,
+  isSelfOfficeClient,
+  SELF_OFFICE_CLIENT_ID,
+} from '../utils/selfOfficeClient';
 import { isIntercompanyEntry } from '../utils/intercompany';
 import {
   propagateIntercompanyCounterpart,
@@ -695,6 +699,9 @@ export function FinanceView({
     const lockedCompanyId = isApexPortfolioReceivable
       ? fSelectedClientId || ''
       : targetOwnerObj?.id || '';
+    const entryOwnerCompanyId = isApexPortfolioReceivable
+      ? selfOfficeClient?.id || SELF_OFFICE_CLIENT_ID
+      : targetOwnerObj?.id || selfOfficeClient?.id || SELF_OFFICE_CLIENT_ID;
     const resolvedOwnerLabel =
       (lockedCompanyId ? getClientName(state.c, lockedCompanyId) : '') ||
       fAvulsoNome.trim() ||
@@ -797,6 +804,7 @@ export function FinanceView({
               desc: fDesc.trim(),
               valor: numericVal,
               venc: fVenc,
+              ownerCompanyId: item.ownerCompanyId || entryOwnerCompanyId,
               cli: lockedCompanyId,
               avulsoPagador: entryModal.tipo === 'r' ? avulsoOverride : undefined,
               pago: paidAlready > 0 && numericVal <= paidAlready ? latestDate : null,
@@ -851,6 +859,7 @@ export function FinanceView({
           valor: numericVal,
           venc: vencIso,
           pago: null,
+          ownerCompanyId: entryOwnerCompanyId,
           cli: lockedCompanyId,
           ...commonMeta,
           competencia: count > 1 ? vencIso.slice(0, 7) : commonMeta.competencia,

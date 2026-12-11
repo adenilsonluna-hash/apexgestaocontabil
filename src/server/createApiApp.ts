@@ -20,69 +20,69 @@ import {
   maskPhoneNumber,
   normalizeFirstAccessDestination,
   verifyFirstAccessChallenge,
-} from './verificationDelivery.ts';
+} from './verificationDelivery.js';
 import {
   formatMessageWithButtonsForWhatsapp,
   sanitizeMessageButtons,
-} from '../utils/crmMessageButtons.ts';
-import { type AuthRequest, requireAuth } from '../middleware/auth.ts';
+} from '../utils/crmMessageButtons.js';
+import { type AuthRequest, requireAuth } from '../middleware/auth.js';
 import {
   getOrCreateUser,
   listCompaniesByUserUid,
   TenantOwnershipError,
   upsertCompanyForUserUid,
-} from '../db/users.ts';
+} from '../db/users.js';
 import {
   formatCpf,
   getCpfFiscalRegion,
   onlyDigits,
   validateCnpj,
   validateCpf,
-} from '../utils/brDocuments.ts';
+} from '../utils/brDocuments.js';
 import {
   normalizeBrasilApiCnpj,
   normalizeCnpjWsResponse,
   RFB_CPF_OFFICIAL_URL,
   type RfbCnpjData,
-} from '../utils/receitaFederal.ts';
+} from '../utils/receitaFederal.js';
 import {
   canRoleManageCertificates,
   generateDemoA1Pfx,
   isValidCertificateId,
   sharedA1Vault,
-} from './certVault.ts';
+} from './certVault.js';
 import {
   BRAZIL_STATE_PORTALS,
   buildRequiredCertidoesCatalog,
   normalizeUf,
   validateCertidaoQuery,
-} from '../utils/certidoes.ts';
+} from '../utils/certidoes.js';
 import {
   fetchInfosimplesOfficialCertidao,
   fetchSerproOfficialCnd,
   getCertidoesApiStatus,
   type OfficialApiProviderId,
   testConfiguredApisLive,
-} from './certidoesApiProviders.ts';
-import { sharedApiCredentialsVault } from './apiCredentialsVault.ts';
+} from './certidoesApiProviders.js';
+import { sharedApiCredentialsVault } from './apiCredentialsVault.js';
 import {
   interpretVoiceFormCommandWithGemini,
   transcribeVoiceAudioWithGemini,
-} from './voiceFormAiService.ts';
-import type { VoiceFormContext, VoiceTurnMemory } from '../types/voiceForm.ts';
+} from './voiceFormAiService.js';
+import type { VoiceFormContext, VoiceTurnMemory } from '../types/voiceForm.js';
 import {
   listIntelligenceSyncRuns,
   queryIntelligenceItems,
   recordIntelligenceItemAccess,
-} from '../db/intelligence.ts';
+} from '../db/intelligence.js';
 import type {
   IntelligenceFilterCategory,
   IntelligenceMediaType,
-} from './intelligenceClassifier.ts';
+} from './intelligenceClassifier.js';
 import {
   authorizeCronTriggerRequest,
   extractCronTokenFromHeaders,
-} from './intelligenceCronJob.ts';
+} from './intelligenceCronJob.js';
 import {
   checkRecoveryDispatchRateLimit,
   createRecoveryChallengeToken,
@@ -91,7 +91,7 @@ import {
   normalizeServerRecoveryDestination,
   type ServerRecoveryChannel,
   verifyRecoveryChallengeToken,
-} from './passwordRecoveryService.ts';
+} from './passwordRecoveryService.js';
 import {
   getIntelligenceCronMeta,
   getIntelligenceCronStatus,
@@ -99,22 +99,22 @@ import {
   runIntelligenceSync,
   startIntelligenceCronWorker,
   stopIntelligenceCronWorker,
-} from './intelligenceCurator.ts';
+} from './intelligenceCurator.js';
 import {
   evaluateServerAuthorization,
   getCompanyAccessPolicy,
   listGovernanceAuditEntries,
   sanitizeGranularPermissionsInput,
   saveCompanyAccessPolicy,
-} from './governancePolicy.ts';
+} from './governancePolicy.js';
 import {
   canRoleManageTutorialPolicies,
   evaluateTutorialServerAuthorization,
   getClientTutorialPolicy,
   listTutorialGovernanceAudit,
   saveClientTutorialPolicy,
-} from './tutorialPolicy.ts';
-import type { ClientActionKey, ClientModuleKey, ClientStatus } from '../types/apex.ts';
+} from './tutorialPolicy.js';
+import type { ClientActionKey, ClientModuleKey, ClientStatus } from '../types/apex.js';
 import {
   type CrmCopilotAction,
   generateFlowWithGemini,
@@ -122,27 +122,20 @@ import {
   runCrmApexCopilot,
   runCrmGeminiChat,
   suggestFlowTimingWithGemini,
-} from './crmApexWorker.ts';
-import {
-  autoRestoreWhatsappSessionIfPaired,
-  connectEvolutionApiQr,
-  disconnectWhatsappBridge,
-  getWhatsappBridgeSnapshot,
-  getWhatsappContacts,
-  getWhatsappGroupsWithMembers,
-  listWhatsappSessionsSnapshot,
-  refreshWhatsappBridgeStatus,
-  removeWhatsappSession,
-  sendWhatsappTextMessage,
-  shutdownWhatsappBridge,
-  startBaileysQrConnection,
-  verifyPhonesOnWhatsapp,
-} from './whatsappQrService.ts';
+} from './crmApexWorker.js';
 import {
   isServerlessRuntime,
   resolveConfiguredCronSecret,
-} from './runtimePaths.ts';
-import { isSafeExternalUrl } from './urlSafety.ts';
+} from './runtimePaths.js';
+import { isSafeExternalUrl } from './urlSafety.js';
+
+let whatsappQrServicePromise: Promise<typeof import('./whatsappQrService.js')> | null = null;
+const loadWhatsappQrService = () => {
+  if (!whatsappQrServicePromise) {
+    whatsappQrServicePromise = import('./whatsappQrService.js');
+  }
+  return whatsappQrServicePromise;
+};
 
 const isSameOriginApiMutation = (req: express.Request): boolean => {
   const requestedWith = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
@@ -1926,11 +1919,12 @@ export function createApiApp(): express.Express {
       typeof req.query.accountId === 'string' && req.query.accountId.trim()
         ? req.query.accountId.trim()
         : undefined;
-    const whatsapp = await refreshWhatsappBridgeStatus(accountId);
+    const wa = await loadWhatsappQrService();
+    const whatsapp = await wa.refreshWhatsappBridgeStatus(accountId);
     return res.json({
       ok: true,
       whatsapp,
-      sessions: listWhatsappSessionsSnapshot(),
+      sessions: wa.listWhatsappSessionsSnapshot(),
     });
   });
 
@@ -1939,12 +1933,13 @@ export function createApiApp(): express.Express {
       typeof req.query.accountId === 'string' && req.query.accountId.trim()
         ? req.query.accountId.trim()
         : undefined;
-    const contacts = await getWhatsappContacts(accountId);
+    const wa = await loadWhatsappQrService();
+    const contacts = await wa.getWhatsappContacts(accountId);
     return res.json({
       ok: true,
       contacts,
-      whatsapp: getWhatsappBridgeSnapshot(accountId),
-      sessions: listWhatsappSessionsSnapshot(),
+      whatsapp: wa.getWhatsappBridgeSnapshot(accountId),
+      sessions: wa.listWhatsappSessionsSnapshot(),
     });
   });
 
@@ -1953,12 +1948,13 @@ export function createApiApp(): express.Express {
       typeof req.query.accountId === 'string' && req.query.accountId.trim()
         ? req.query.accountId.trim()
         : undefined;
-    const result = await getWhatsappGroupsWithMembers(accountId);
+    const wa = await loadWhatsappQrService();
+    const result = await wa.getWhatsappGroupsWithMembers(accountId);
     return res.json({
       ok: true,
       ...result,
-      whatsapp: getWhatsappBridgeSnapshot(accountId),
-      sessions: listWhatsappSessionsSnapshot(),
+      whatsapp: wa.getWhatsappBridgeSnapshot(accountId),
+      sessions: wa.listWhatsappSessionsSnapshot(),
     });
   });
 
@@ -1977,7 +1973,8 @@ export function createApiApp(): express.Express {
     const phones = rawPhones
       .filter((p: unknown): p is string => typeof p === 'string' && p.trim().length >= 8)
       .slice(0, 80);
-    const matches = await verifyPhonesOnWhatsapp(phones, accountId);
+    const wa = await loadWhatsappQrService();
+    const matches = await wa.verifyPhonesOnWhatsapp(phones, accountId);
     return res.json({
       ok: true,
       matches,
@@ -1998,9 +1995,10 @@ export function createApiApp(): express.Express {
         ? body.accountId.trim()
         : undefined;
 
+    const wa = await loadWhatsappQrService();
     try {
       if (mode === 'evolution') {
-        const snapshot = await connectEvolutionApiQr({
+        const snapshot = await wa.connectEvolutionApiQr({
           baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : '',
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : '',
           instanceName: typeof body.instanceName === 'string' ? body.instanceName : '',
@@ -2009,15 +2007,15 @@ export function createApiApp(): express.Express {
         return res.json({
           ok: true,
           whatsapp: snapshot,
-          sessions: listWhatsappSessionsSnapshot(),
+          sessions: wa.listWhatsappSessionsSnapshot(),
         });
       }
       const forceReset = Boolean(body.forceReset);
-      const snapshot = await startBaileysQrConnection(forceReset, accountId);
+      const snapshot = await wa.startBaileysQrConnection(forceReset, accountId);
       return res.json({
         ok: true,
         whatsapp: snapshot,
-        sessions: listWhatsappSessionsSnapshot(),
+        sessions: wa.listWhatsappSessionsSnapshot(),
       });
     } catch (err) {
       const message =
@@ -2025,8 +2023,8 @@ export function createApiApp(): express.Express {
       return res.status(400).json({
         ok: false,
         error: message,
-        whatsapp: getWhatsappBridgeSnapshot(accountId),
-        sessions: listWhatsappSessionsSnapshot(),
+        whatsapp: wa.getWhatsappBridgeSnapshot(accountId),
+        sessions: wa.listWhatsappSessionsSnapshot(),
       });
     }
   });
@@ -2043,11 +2041,12 @@ export function createApiApp(): express.Express {
       typeof body.accountId === 'string' && body.accountId.trim()
         ? body.accountId.trim()
         : undefined;
-    const snapshot = await disconnectWhatsappBridge(accountId);
+    const wa = await loadWhatsappQrService();
+    const snapshot = await wa.disconnectWhatsappBridge(accountId);
     return res.json({
       ok: true,
       whatsapp: snapshot,
-      sessions: listWhatsappSessionsSnapshot(),
+      sessions: wa.listWhatsappSessionsSnapshot(),
     });
   });
 
@@ -2063,10 +2062,11 @@ export function createApiApp(): express.Express {
     if (!accountId) {
       return res.status(400).json({ ok: false, error: 'Informe o identificador da conta WhatsApp.' });
     }
-    const sessionsList = await removeWhatsappSession(accountId);
+    const wa = await loadWhatsappQrService();
+    const sessionsList = await wa.removeWhatsappSession(accountId);
     return res.json({
       ok: true,
-      whatsapp: getWhatsappBridgeSnapshot(),
+      whatsapp: wa.getWhatsappBridgeSnapshot(),
       sessions: sessionsList,
     });
   });
@@ -2091,7 +2091,8 @@ export function createApiApp(): express.Express {
       buttons.length > 0
         ? formatMessageWithButtonsForWhatsapp(rawText, buttons)
         : rawText;
-    const result = await sendWhatsappTextMessage(phone, text, jid, accountId);
+    const wa = await loadWhatsappQrService();
+    const result = await wa.sendWhatsappTextMessage(phone, text, jid, accountId);
     return res.status(result.ok ? 200 : 400).json(result);
   });
 

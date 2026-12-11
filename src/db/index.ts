@@ -1,7 +1,7 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
-import * as schema from './schema.ts';
-import { resolveDatabasePoolConfig } from '../server/runtimePaths.ts';
+import * as schema from './schema.js';
+import { resolveDatabasePoolConfig } from '../server/runtimePaths.js';
 
 declare global {
   var _postgresPool: Pool | undefined;

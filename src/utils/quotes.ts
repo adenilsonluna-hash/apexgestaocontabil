@@ -4,8 +4,8 @@ import {
   DocumentItem,
   QuoteLineItem,
   QuoteStatus,
-} from '../types/apex';
-import { todayIso } from './format';
+} from '../types/apex.js';
+import { todayIso } from './format.js';
 
 const roundCurrency = (value: number): number =>
   Math.round((Number(value) || 0) * 100) / 100;

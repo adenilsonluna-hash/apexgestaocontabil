@@ -8,12 +8,12 @@ import type {
   TutorialModuleId,
   TutorialScope,
   UserRole,
-} from '../types/apex';
+} from '../types/apex.js';
 import {
   canClientAccessModule,
   resolveClientGranularPermissions,
-} from './governancePermissions';
-import { isAuditorMaster } from './teamAccess';
+} from './governancePermissions.js';
+import { isAuditorMaster } from './teamAccess.js';
 
 function isClientRadarEnabled(client?: Client | null): boolean {
   if (!client) return false;

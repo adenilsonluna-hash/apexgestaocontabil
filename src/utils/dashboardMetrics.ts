@@ -17,7 +17,8 @@ import { getHrDashboardStats } from './hr';
 import { buildRecurringTaskAlerts } from './recurringTasks';
 import { TAX_REGIME_SHORT_LABELS } from './regimeObligations';
 import { findSelfOfficeClient, isSelfOfficeClient } from './selfOfficeClient';
-import { excludeIntercompanyEntries, getIntercompanyEntries } from './intercompany';
+import { getIntercompanyEntries } from './intercompany';
+import { filterScopedDashboardLedgerEntries, isLedgerEntryOwnedByOffice } from './companyScope';
 import { buildDashboardTaxAlerts, DEFAULT_TAX_TOLERANCE_DAYS } from './taxReminders';
 
 export interface RegimeShareItem {
@@ -139,7 +140,9 @@ export const buildDashboardOverview = (state: AppState, today: string): Dashboar
   const sumRemaining = (entries: LedgerEntry[]) =>
     sumValues(entries.map((l) => ({ valor: getEntryRemainingAmount(l) })));
 
-  const consolidatedEntries = excludeIntercompanyEntries(state.l, state.c);
+  const consolidatedEntries = filterScopedDashboardLedgerEntries(state, null, {
+    includeIntercompany: false,
+  });
   const intercompanyReceivables = getIntercompanyEntries(state.l, state.c, 'r');
   const intercompanyOpenTotal = sumRemaining(
     intercompanyReceivables.filter((l) => getEntryRemainingAmount(l) > 0),
@@ -208,7 +211,13 @@ export const buildDashboardOverview = (state: AppState, today: string): Dashboar
     .sort((a, b) => b.amount - a.amount)
     .slice(0, 5);
 
-  const clientInfos = state.c.map((c) => ({ client: c, info: getClientInfo(c, state.l, today) }));
+  const officeOnlyReceivables = (state.l || []).filter(
+    (entry) => entry.tipo === 'r' && isLedgerEntryOwnedByOffice(entry, state.c),
+  );
+  const clientInfos = state.c.map((c) => ({
+    client: c,
+    info: getClientInfo(c, officeOnlyReceivables, today),
+  }));
   const activeClients = clientInfos.filter((x) => x.info.ativo);
   const overdueClientsCount = activeClients.filter((x) => x.info.sit === 'atraso').length;
   const onTimeClientsCount = activeClients.length - overdueClientsCount;
@@ -313,7 +322,7 @@ export const buildDashboardOverview = (state: AppState, today: string): Dashboar
 
   return {
     currentMonth,
-    monthHighlights: buildDashboardMonthHighlights(state.l, today),
+    monthHighlights: buildDashboardMonthHighlights(consolidatedEntries, today),
     openRec,
     openPay,
     overdueRec,

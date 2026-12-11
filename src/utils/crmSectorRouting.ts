@@ -3,8 +3,8 @@ import type {
   CrmSectorRoutingRule,
   CrmSectorRoutingStrategy,
   CrmWhatsappLine,
-} from '../types/crmApex';
-import { inferWhatsappLineCategory } from './crmWhatsappMulti';
+} from '../types/crmApex.js';
+import { inferWhatsappLineCategory } from './crmWhatsappMulti.js';
 
 export const SECTOR_ROUTING_STRATEGY_META: Record<
   CrmSectorRoutingStrategy,

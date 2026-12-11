@@ -9,10 +9,15 @@ import {
   JournalEntryLine,
   JournalEntryOrigin,
   ProviderConfig,
-} from '../types/apex';
-import { ResolvedDocumentAccountant } from './accountants';
-import { formatDate, iso, todayIso, uid } from './format';
-import { isSelfOfficeClient } from './selfOfficeClient';
+} from '../types/apex.js';
+import { ResolvedDocumentAccountant } from './accountants.js';
+import { formatDate, iso, todayIso, uid } from './format.js';
+import { isSelfOfficeClient } from './selfOfficeClient.js';
+import { isIntercompanyEntry } from './intercompany.js';
+import {
+  isLedgerEntryOwnedByCompany,
+  isLedgerEntryOwnedByOffice,
+} from './ledgerOwnership.js';
 
 const roundCurrency = (v: number): number =>
   Math.round((Number(v) || 0) * 100) / 100;
@@ -1161,13 +1166,18 @@ export const buildAutomaticJournalEntriesForClient = (
     }
   }
 
-  // 3. Financeiro Liquidado (state.l)
+  // 3. Financeiro Liquidado (state.l) — strictly isolated per owning company (`ownerCompanyId`)
   const selfOffice = isSelfOfficeClient(client);
   for (const item of state.l || []) {
     if (!item.pago || !(Number(item.valor) > 0)) continue;
+    const ownedByOffice = isLedgerEntryOwnedByOffice(item, state.c || []);
+    const ownedByThisClient = isLedgerEntryOwnedByCompany(item, state.c || [], clientId);
+    const isApexFeeBilledToThisClient =
+      !selfOffice && item.tipo === 'r' && ownedByOffice && item.cli === clientId;
+
     const appliesToClient = selfOffice
-      ? true
-      : item.tipo === 'r' && item.cli === clientId;
+      ? ownedByOffice && !isIntercompanyEntry(item, state.c || [])
+      : ownedByThisClient || isApexFeeBilledToThisClient;
     if (!appliesToClient) continue;
 
     const key = `fin:${clientId}:${item.id}`;
@@ -1178,7 +1188,7 @@ export const buildAutomaticJournalEntriesForClient = (
     let lines: JournalEntryLine[];
     let hist: string;
 
-    if (selfOffice) {
+    if (selfOffice || ownedByThisClient) {
       if (item.tipo === 'r') {
         const revAcc = pickAccountByCode(analytic, '3.1.01.01', 'receita')!;
         lines = [makeLine(bankAcc, 'D', val), makeLine(revAcc, 'C', val)];

@@ -2,7 +2,7 @@ import type {
   CrmAutoResponderScheduleConfig,
   CrmBusinessDaySchedule,
   CrmWeekdayKey,
-} from '../types/crmApex';
+} from '../types/crmApex.js';
 
 export const WEEKDAY_ORDER: CrmWeekdayKey[] = [
   'seg',

@@ -2,8 +2,8 @@ import type {
   CrmAiAgent,
   CrmAiSystemInstructions,
   CrmAiToneOfVoice,
-} from '../types/crmApex';
-import { getTonePresetMeta } from './crmApexEngine';
+} from '../types/crmApex.js';
+import { getTonePresetMeta } from './crmApexEngine.js';
 
 export interface SystemInstructionPreset {
   id: string;

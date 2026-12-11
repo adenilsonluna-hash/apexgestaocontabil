@@ -59,27 +59,37 @@ const loadServiceAccountFromEnv = (): ServiceAccount | null => {
   return null;
 };
 
-if (!getApps().length) {
-  const serviceAccount = loadServiceAccountFromEnv();
-  const projectId = serviceAccount?.projectId || loadFirebaseProjectId();
-  let initialized = false;
-  if (serviceAccount) {
-    try {
-      initializeApp({
-        credential: cert(serviceAccount),
-        projectId,
-      });
-      initialized = true;
-    } catch (err) {
-      console.warn(
-        'Credencial Firebase Admin de ambiente inválida; usando inicialização padrão.',
-        err instanceof Error ? err.message : err,
-      );
+let cachedAuth: ReturnType<typeof getAuth> | null = null;
+
+export const getAdminAuth = (): ReturnType<typeof getAuth> => {
+  if (cachedAuth) return cachedAuth;
+  if (!getApps().length) {
+    const serviceAccount = loadServiceAccountFromEnv();
+    const projectId = serviceAccount?.projectId || loadFirebaseProjectId();
+    let initialized = false;
+    if (serviceAccount) {
+      try {
+        initializeApp({
+          credential: cert(serviceAccount),
+          projectId,
+        });
+        initialized = true;
+      } catch (err) {
+        console.warn(
+          'Credencial Firebase Admin de ambiente inválida; usando inicialização padrão.',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    if (!initialized) {
+      initializeApp(projectId ? { projectId } : undefined);
     }
   }
-  if (!initialized) {
-    initializeApp(projectId ? { projectId } : undefined);
-  }
-}
+  cachedAuth = getAuth();
+  return cachedAuth;
+};
 
-export const adminAuth = getAuth();
+export const adminAuth = {
+  verifyIdToken: (...args: Parameters<ReturnType<typeof getAuth>['verifyIdToken']>) =>
+    getAdminAuth().verifyIdToken(...args),
+};

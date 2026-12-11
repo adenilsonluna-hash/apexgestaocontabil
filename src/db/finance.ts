@@ -1,8 +1,9 @@
-import { and, asc, desc, eq } from 'drizzle-orm';
-import { db } from './index.ts';
+import { and, asc, desc, eq, inArray, isNull, or } from 'drizzle-orm';
+import { db } from './index.js';
 import {
   accountsPayable,
   accountsReceivable,
+  chartAccounts,
   clients,
   companies,
   companyUsers,
@@ -11,14 +12,22 @@ import {
   journalEntryLines,
   plans,
   users,
-} from './schema.ts';
+} from './schema.js';
 
 async function assertUserHasEmpresaAccess(uid: string, empresaId: number): Promise<void> {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    throw new Error('Unauthorized: missing authenticated user identifier.');
+  }
+  if (!Number.isInteger(empresaId) || empresaId <= 0) {
+    throw new Error('Forbidden: valid positive empresaId is required for all tenant operations.');
+  }
+
   const owned = await db
     .select({ id: companies.id })
     .from(companies)
     .innerJoin(users, eq(companies.userId, users.id))
-    .where(and(eq(companies.id, empresaId), eq(users.uid, uid)))
+    .where(and(eq(companies.id, empresaId), eq(users.uid, cleanUid)))
     .limit(1);
 
   if (owned.length > 0) return;
@@ -159,6 +168,25 @@ export async function createBalancedJournalEntryTransactional(
       .limit(1);
     if (userRows.length === 0) {
       throw new Error('Usuário autenticado não localizado para gravação contábil.');
+    }
+
+    const uniqueAccountIds = [...new Set(input.lines.map((line) => Number(line.accountId)))];
+    if (uniqueAccountIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+      throw new Error('Conta contábil inválida informada nas linhas do lançamento.');
+    }
+    const allowedAccounts = await tx
+      .select({ id: chartAccounts.id })
+      .from(chartAccounts)
+      .where(
+        and(
+          inArray(chartAccounts.id, uniqueAccountIds),
+          or(eq(chartAccounts.companyId, empresaId), isNull(chartAccounts.companyId)),
+        ),
+      );
+    if (allowedAccounts.length !== uniqueAccountIds.length) {
+      throw new Error(
+        'Forbidden: uma ou mais contas contábeis não pertencem à empresa selecionada.',
+      );
     }
 
     const [entry] = await tx

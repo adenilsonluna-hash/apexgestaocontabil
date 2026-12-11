@@ -3,9 +3,9 @@ import {
   DocumentItem,
   TaxObligationReminder,
   TaxObligationTemplate,
-} from '../types/apex';
-import { daysBetween, getDocCategory, roundCurrency } from './finance';
-import { dueDate, todayIso, uid } from './format';
+} from '../types/apex.js';
+import { daysBetween, getDocCategory, roundCurrency } from './finance.js';
+import { dueDate, todayIso, uid } from './format.js';
 
 export type { TaxObligationTemplate };
 

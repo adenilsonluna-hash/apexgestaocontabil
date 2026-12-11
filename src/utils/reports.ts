@@ -31,6 +31,7 @@ import {
 } from './finance';
 import { formatDate, todayIso } from './format';
 import { isIntercompanyEntry } from './intercompany';
+import { filterScopedDashboardLedgerEntries } from './companyScope';
 import {
   buildClientExecutiveDossierReport,
   buildCommercialSupportReport,
@@ -669,8 +670,16 @@ export const buildComprehensiveReportsSnapshot = (
   filters: ComprehensiveReportsFilters,
   refToday = todayIso(),
 ): ComprehensiveReportsSnapshot => {
+  const selectedClientIdFilterForLedger = filters.personFilter.startsWith('c:')
+    ? filters.personFilter.slice(2)
+    : null;
+  const scopedLedgerForReport = filterScopedDashboardLedgerEntries(
+    state,
+    selectedClientIdFilterForLedger,
+    { includeIntercompany: false },
+  );
   const { months, lo, hi, filtered, rows, useCustom, inDueRange } = buildReportData(
-    state.l,
+    scopedLedgerForReport,
     state.m,
     filters.period,
     filters.customStart,
@@ -1218,8 +1227,11 @@ export const buildProfitabilityComparisonReport = (
   //    and populate filtered revenue buckets.
   const personKind = personFilter ? personFilter.slice(0, 1) : '';
   const personVal = personFilter ? personFilter.slice(2) : '';
+  const officeScopedLedger = filterScopedDashboardLedgerEntries(state, null, {
+    includeIntercompany: false,
+  });
 
-  state.l.forEach((entry) => {
+  officeScopedLedger.forEach((entry) => {
     if (entry.tipo !== 'r') return;
     const { amount, count } = resolveEntryPeriodValue(entry, basis, lo, hi, methodFilter);
     if (amount <= 0) return;
@@ -1253,7 +1265,7 @@ export const buildProfitabilityComparisonReport = (
   // 2) Process payables: direct client/contract costs vs unallocated general office expenses
   let totalDespesasGerais = 0;
 
-  state.l.forEach((entry) => {
+  officeScopedLedger.forEach((entry) => {
     if (entry.tipo !== 'p') return;
     const { amount, count } = resolveEntryPeriodValue(entry, basis, lo, hi, methodFilter);
     if (amount <= 0) return;

@@ -5,8 +5,8 @@ import {
   ClientModuleKey,
   PortalPermissions,
   ProviderConfig,
-} from '../types/apex';
-import { generateNextClientCode } from './entityCodes';
+} from '../types/apex.js';
+import { generateNextClientCode } from './entityCodes.js';
 
 export const SELF_OFFICE_CLIENT_ID = 'apex-proprio';
 

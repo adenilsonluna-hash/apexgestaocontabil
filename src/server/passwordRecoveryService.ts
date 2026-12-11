@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {
   sendEmailViaConfiguredProvider,
   sendSmsViaConfiguredProvider,
-} from './verificationDelivery.ts';
+} from './verificationDelivery.js';
 
 export type ServerRecoveryChannel = 'email' | 'phone';
 

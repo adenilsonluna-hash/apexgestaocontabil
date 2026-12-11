@@ -1,4 +1,4 @@
-import { APEX_LOGO_DARK, APEX_LOGO_LIGHT } from '../assets/apexLogos';
+import { APEX_LOGO_DARK, APEX_LOGO_LIGHT } from '../assets/apexLogos.js';
 import {
   BrandLetterSpacingMode,
   BrandSettings,
@@ -7,7 +7,7 @@ import {
   LogoResolutionMode,
   ProviderConfig,
   SloganCaseMode,
-} from '../types/apex';
+} from '../types/apex.js';
 
 export const DEFAULT_APEX_LOGO_PATH = '/assets/aistudio/logomarca_d54a5fc5.jpg';
 export const DEFAULT_APEX_TITLE = 'GESTÃO';

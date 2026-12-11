@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import cron, { type ScheduledTask } from 'node-cron';
-import { resolveConfiguredCronSecret } from './runtimePaths.ts';
+import { resolveConfiguredCronSecret } from './runtimePaths.js';
 import {
   computeNextTwoHourCronIso,
   type IntelligenceSyncSummary,
-} from './intelligenceClassifier.ts';
-import { queryIntelligenceItems } from '../db/intelligence.ts';
+} from './intelligenceClassifier.js';
+import { queryIntelligenceItems } from '../db/intelligence.js';
 
 export const INTELLIGENCE_CRON_EXPRESSION = '0 */2 * * *';
 export const INTELLIGENCE_CRON_TIMEZONE = 'America/Sao_Paulo';

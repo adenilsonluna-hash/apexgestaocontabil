@@ -1,14 +1,79 @@
 import { AppState, Client, LedgerEntry } from '../types/apex';
 import { isSelfOfficeClient } from './selfOfficeClient';
+import { isIntercompanyEntry } from './intercompany';
+import {
+  isLedgerEntryOwnedByCompany,
+  isLedgerEntryOwnedByOffice,
+  resolveLedgerEntryOwnerCompanyId,
+  resolveSelfOfficeId,
+} from './ledgerOwnership';
 import { resolveCompanyCustomersForCompany } from './companyCustomers';
 import { stripOtherUsersManualSignatures } from './userManualSignature';
+
+export {
+  isLedgerEntryOwnedByCompany,
+  isLedgerEntryOwnedByOffice,
+  resolveLedgerEntryOwnerCompanyId,
+  resolveSelfOfficeId,
+};
+
+/**
+ * Strictly filters ledger entries to APEX's own financial records only.
+ * External clients' payables (`tipo: 'p'`) and client-owned receivables (`ownerCompanyId !== selfId`)
+ * are ALWAYS excluded.
+ */
+export const filterOfficeOwnedLedgerEntries = (
+  entries: LedgerEntry[],
+  clients: Client[],
+  options?: { includeIntercompany?: boolean; tipo?: 'r' | 'p' },
+): LedgerEntry[] =>
+  (entries || []).filter((entry) => {
+    if (options?.tipo && entry.tipo !== options.tipo) return false;
+    if (!isLedgerEntryOwnedByOffice(entry, clients)) return false;
+    if (!options?.includeIntercompany && isIntercompanyEntry(entry, clients)) return false;
+    return true;
+  });
+
+/**
+ * Resolves the strictly isolated ledger entries for dashboards, charts, exports, and reports.
+ * - When scoped to a single external company (`activeClientId` or single-company `state.c`),
+ *   returns ONLY that company's own entries (excluding APEX and all other companies).
+ * - When viewing the global/administrative APEX dashboard, returns ONLY APEX-owned entries
+ *   (NEVER incorporating client companies' payables or client-owned receivables).
+ */
+export const filterScopedDashboardLedgerEntries = (
+  state: AppState,
+  activeClientId?: string | null,
+  options?: { includeIntercompany?: boolean },
+): LedgerEntry[] => {
+  const clients = state.c || [];
+  const entries = state.l || [];
+  const cleanId = String(activeClientId || '').trim();
+
+  if (cleanId) {
+    const target = clients.find((c) => c.id === cleanId);
+    if (!target) return [];
+    if (isSelfOfficeClient(target)) {
+      return filterOfficeOwnedLedgerEntries(entries, clients, options);
+    }
+    return entries.filter((entry) => isLedgerEntryOwnedByCompany(entry, clients, cleanId));
+  }
+
+  // If AppState was already pre-scoped via scopeAppStateToClient to a single external company
+  if (clients.length === 1 && !isSelfOfficeClient(clients[0])) {
+    const singleId = clients[0].id;
+    return entries.filter((entry) => isLedgerEntryInCompanyScope(entry, clients, singleId));
+  }
+
+  return filterOfficeOwnedLedgerEntries(entries, clients, options);
+};
 
 /**
  * Checks whether a single financial ledger entry (Contas a Receber or Contas a Pagar)
  * belongs to the selected company (`activeClientId`).
- * - External client companies only see entries strictly linked to their own `id`.
- * - APEX (the accounting office itself) receives all Contas a Receber (`tipo === 'r'`)
- *   paid by client companies and avulso payers, plus internal office payables (`tipo === 'p'` with no external `cli`).
+ * - When `activeClientId` is empty or refers to APEX (self-office): ONLY APEX-owned entries match.
+ *   External client companies' payables and client-owned receivables NEVER leak into APEX.
+ * - External client companies only see entries strictly owned by their `id` (or legacy APEX billing targeting `cli === id`).
  */
 export const isLedgerEntryInCompanyScope = (
   entry: LedgerEntry,
@@ -16,13 +81,30 @@ export const isLedgerEntryInCompanyScope = (
   activeClientId?: string | null,
 ): boolean => {
   const cleanId = String(activeClientId || '').trim();
-  if (!cleanId) return true;
-  if (entry.cli === cleanId) return true;
-  const targetClient = clients.find((c) => c.id === cleanId);
+  if (!cleanId) {
+    return isLedgerEntryOwnedByOffice(entry, clients);
+  }
+
+  const targetClient = (clients || []).find((c) => c.id === cleanId);
   if (!targetClient) return false;
-  const targetIsSelfOffice = isSelfOfficeClient(targetClient);
-  if (!targetIsSelfOffice) return false;
-  return entry.tipo === 'r' || (entry.tipo === 'p' && !entry.cli);
+
+  if (isSelfOfficeClient(targetClient)) {
+    return isLedgerEntryOwnedByOffice(entry, clients);
+  }
+
+  const ownerId = resolveLedgerEntryOwnerCompanyId(entry, clients);
+  if (ownerId === cleanId) return true;
+
+  // Legacy APEX-billed honorários targeting this client (no separate external owner)
+  if (
+    entry.tipo === 'r' &&
+    isLedgerEntryOwnedByOffice(entry, clients) &&
+    entry.cli === cleanId
+  ) {
+    return true;
+  }
+
+  return false;
 };
 
 export const filterLedgerEntriesForCompany = (

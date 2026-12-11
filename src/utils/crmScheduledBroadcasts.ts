@@ -1,13 +1,13 @@
-import type { Client } from '../types/apex';
+import type { Client } from '../types/apex.js';
 import type {
   CrmApexState,
   CrmBroadcastAudienceType,
   CrmBroadcastRecurrence,
   CrmScheduledBroadcast,
-} from '../types/crmApex';
-import { canonicalPhoneMatchKey } from './crmContactsSync';
-import { normalizeWhatsappPhone } from './crmApexEngine';
-import { hasContactReceivedOutboundMessage } from './crmMessageButtons';
+} from '../types/crmApex.js';
+import { canonicalPhoneMatchKey } from './crmContactsSync.js';
+import { normalizeWhatsappPhone } from './crmApexEngine.js';
+import { hasContactReceivedOutboundMessage } from './crmMessageButtons.js';
 
 export interface ResolvedBroadcastRecipient {
   contactId?: string;

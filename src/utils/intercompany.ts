@@ -1,5 +1,5 @@
-import { Client, LedgerEntry } from '../types/apex';
-import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
+import { Client, LedgerEntry } from '../types/apex.js';
+import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient.js';
 
 /**
  * Identifies whether a ledger entry belongs to an internal intercompany operation

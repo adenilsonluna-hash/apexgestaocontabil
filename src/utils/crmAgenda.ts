@@ -1,4 +1,4 @@
-import type { AppState } from '../types/apex';
+import type { AppState } from '../types/apex.js';
 import type {
   CrmApexState,
   CrmAppointment,
@@ -6,10 +6,10 @@ import type {
   CrmAppointmentType,
   CrmContact,
   CrmConversation,
-} from '../types/crmApex';
-import { buildMonthlyTaxAgenda } from './solutionsHub';
-import { getTaskCycleDueDate } from './recurringTasks';
-import { todayIso } from './format';
+} from '../types/crmApex.js';
+import { buildMonthlyTaxAgenda } from './solutionsHub.js';
+import { getTaskCycleDueDate } from './recurringTasks.js';
+import { todayIso } from './format.js';
 
 export type UnifiedCalendarSource =
   | 'crm_atendimento'

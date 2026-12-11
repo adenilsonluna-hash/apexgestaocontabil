@@ -10,15 +10,15 @@ import {
   normalizeThumbnailUrl,
   parseIso8601Duration,
   sanitizePlainSummary,
-} from './intelligenceClassifier.ts';
+} from './intelligenceClassifier.js';
 import {
   recordIntelligenceSyncRun,
   upsertIntelligenceItems,
-} from '../db/intelligence.ts';
+} from '../db/intelligence.js';
 import {
   IntelligenceCronScheduler,
   type IntelligenceCronStatusSnapshot,
-} from './intelligenceCronJob.ts';
+} from './intelligenceCronJob.js';
 
 interface ExtendedRssItem {
   title?: string;

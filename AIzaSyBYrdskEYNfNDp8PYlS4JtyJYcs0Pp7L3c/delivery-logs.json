@@ -1,5 +1,23 @@
 [
   {
+    "id": "dlv-f816dadfc1bb",
+    "emIso": "2026-12-11T18:23:49.314Z",
+    "canal": "email",
+    "destinoMascarado": "ad***@apex.com.br",
+    "status": "failed",
+    "provider": "brevo",
+    "detalhe": "Provedor de e-mail (Brevo) recusou o envio (HTTP 401). Verifique BREVO_API_KEY e RECOVERY_FROM_EMAIL."
+  },
+  {
+    "id": "dlv-af4165721e04",
+    "emIso": "2026-12-11T18:23:48.971Z",
+    "canal": "sms",
+    "destinoMascarado": "(68) 9****-0092",
+    "status": "provider_unconfigured",
+    "provider": "sms",
+    "detalhe": "Provedor de SMS/WhatsApp não configurado ou desconectado neste ambiente (configure Twilio/Webhook, conecte o WhatsApp do escritório ou utilize o código de confirmação do Auditor Master)."
+  },
+  {
     "id": "dlv-23378e184e2c",
     "emIso": "2026-12-11T17:28:49.996Z",
     "canal": "sms",

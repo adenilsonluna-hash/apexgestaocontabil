@@ -1,4 +1,4 @@
-import { Client, Contract, LocalUser, TeamMember } from '../types/apex';
+import { Client, Contract, LocalUser, TeamMember } from '../types/apex.js';
 
 export const CLIENT_CODE_PREFIX = 'CLI';
 export const LEGACY_CLIENT_CODE_PREFIX = 'EMP';

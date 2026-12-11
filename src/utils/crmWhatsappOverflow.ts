@@ -10,13 +10,13 @@ import type {
   CrmWhatsappLineCategory,
   CrmWhatsappLineConnectionStatus,
   CrmWhatsappOverflowRule,
-} from '../types/crmApex';
+} from '../types/crmApex.js';
 import {
   formatWhatsappPhoneDisplay,
   inferWhatsappLineCategory,
   WHATSAPP_LINE_CATEGORY_LABELS,
-} from './crmWhatsappMulti';
-import { uid } from './format';
+} from './crmWhatsappMulti.js';
+import { uid } from './format.js';
 
 export const OVERFLOW_FLOW_STATUS_META: Record<
   CrmOverflowFlowStatus,

@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
-import { db } from './index.ts';
-import { companies, users } from './schema.ts';
+import { db } from './index.js';
+import { companies, users } from './schema.js';
 
 export async function getOrCreateUser(uid: string, email: string, nome?: string) {
   try {

@@ -5,18 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import forge from 'node-forge';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { resolveServerDataDir } from './runtimePaths.ts';
+import { resolveServerDataDir } from './runtimePaths.js';
 import type {
   CertificateReplacementRecord,
   CertificateUsageAction,
   CertificateUsageLogEntry,
   HostedA1CertificateMeta,
   SignaturePlacement,
-} from '../types/apex.ts';
+} from '../types/apex.js';
 import {
   type CertificateValidityReport,
   validateA1Certificate,
-} from '../utils/certificateValidity.ts';
+} from '../utils/certificateValidity.js';
 
 interface EncryptedA1VaultEntry {
   meta: HostedA1CertificateMeta;

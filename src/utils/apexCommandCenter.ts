@@ -31,6 +31,7 @@ import { buildRecurringTaskAlerts, getTaskCycleKey } from './recurringTasks';
 import { TAX_REGIME_SHORT_LABELS } from './regimeObligations';
 import { findSelfOfficeClient, isSelfOfficeClient } from './selfOfficeClient';
 import { isIntercompanyEntry } from './intercompany';
+import { isLedgerEntryOwnedByCompany, isLedgerEntryOwnedByOffice } from './companyScope';
 import { SYNCED_PAYABLE_BK_PREFIX, SYNCED_RECEIVABLE_BK_PREFIX } from './receivablesSync';
 import { buildDashboardTaxAlerts, DEFAULT_TAX_TOLERANCE_DAYS } from './taxReminders';
 
@@ -203,6 +204,17 @@ export interface IndividualClientDashboardData {
     titulosVencidosCount: number;
     recebidoNoMes: number;
     proximoVencimento: string | null;
+  };
+  /** Financeiro próprio exclusivo desta empresa (Contas a Pagar e Receber da própria empresa, sem mistura com APEX ou outras empresas) */
+  ownFinancials: {
+    pagarEmAberto: number;
+    pagarVencido: number;
+    pagarPagoMes: number;
+    pagarAbertosCount: number;
+    receberEmAberto: number;
+    receberVencido: number;
+    receberRecebidoMes: number;
+    receberAbertosCount: number;
   };
   /** Contabilidade, Livro Caixa, Fiscal e DP exclusivos deste cliente */
   accounting: {
@@ -406,11 +418,10 @@ export const buildApexCommandCenterMetrics = (
   const hrEmployees = state.hrEmployees || [];
   const hrRequests = state.hrRequests || [];
 
-  // 1. Unified Office Financials (Single Source of Truth — Zero Double Counting)
+  // 1. Unified Office Financials (Single Source of Truth — Strictly APEX-owned, Zero Client Leakage)
   const officeLedger = ledger.filter((entry) => {
     if (isIntercompanyEntry(entry, state.c || [])) return false;
-    if (entry.tipo === 'r') return true;
-    return !entry.cli || (Boolean(selfId) && entry.cli === selfId);
+    return isLedgerEntryOwnedByOffice(entry, state.c || []);
   });
   const selfBillCashIds = new Set(
     (state.clientFinancialBills || [])
@@ -739,7 +750,7 @@ export const buildApexCommandCenterMetrics = (
   const openSupportTickets = (state.supportTickets || []).filter(
     (t) => t.status === 'aberto' || t.status === 'em_atendimento',
   ).length;
-  const dueSoonPayablesAndRecs = ledger.filter((l) => {
+  const dueSoonPayablesAndRecs = officeLedger.filter((l) => {
     if (getEntryRemainingAmount(l) <= 0) return false;
     const daysAhead =
       l.tipo === 'p'
@@ -857,7 +868,10 @@ export const buildIndividualClientDashboard = (
   const currentMonthLabel = monthLabel(currentMonth);
   const yearStart = `${today.slice(0, 4)}-01-01`;
 
-  const clientInfo = getClientInfo(client, state.l || [], today);
+  const officeOnlyReceivables = (state.l || []).filter(
+    (l) => l.tipo === 'r' && isLedgerEntryOwnedByOffice(l, state.c || []),
+  );
+  const clientInfo = getClientInfo(client, officeOnlyReceivables, today);
   const sitMeta = {
     dia: { label: 'Em dia', tone: 'success' as const },
     atraso: { label: 'Com atraso', tone: 'danger' as const },
@@ -866,13 +880,13 @@ export const buildIndividualClientDashboard = (
   }[clientInfo.sit];
 
   const clientContracts = (state.m || []).filter((m) => m.cli === client.id);
-  const primary = getPrimaryClientContract(state.m || [], client.id, state.l || [], today);
+  const primary = getPrimaryClientContract(state.m || [], client.id, officeOnlyReceivables, today);
   let primaryContract: IndividualClientDashboardData['primaryContract'] = null;
   if (primary) {
     const planDisplay = resolveContractPlanDisplay(primary, state.pl || []);
     const effStatus = resolveContractEffectiveStatus(
       primary,
-      (state.l || []).filter((l) => l.mid === primary.id),
+      officeOnlyReceivables.filter((l) => l.mid === primary.id),
       today,
     );
     const meta = CONTRACT_STATUS_META[effStatus];
@@ -889,10 +903,8 @@ export const buildIndividualClientDashboard = (
     };
   }
 
-  // Strictly isolated billing entries for this client
-  const clientReceivables = (state.l || []).filter(
-    (l) => l.tipo === 'r' && l.cli === client.id,
-  );
+  // Strictly isolated APEX billing entries targeting this client (never includes client's own receivables)
+  const clientReceivables = officeOnlyReceivables.filter((l) => l.cli === client.id);
   let totalAberto = 0;
   let totalEmAtraso = 0;
   let titulosEmAbertoCount = 0;
@@ -916,6 +928,101 @@ export const buildIndividualClientDashboard = (
     for (const r of getEntryRealizedEntries(l)) {
       if (r.data && r.data.startsWith(currentMonth)) {
         recebidoNoMes = roundCurrency(recebidoNoMes + r.valor);
+      }
+    }
+  }
+
+  // Strictly isolated OWN operational payables & receivables belonging exclusively to `client.id`
+  const ownLedgerEntries = (state.l || []).filter((l) => {
+    if (selfOffice) {
+      return isLedgerEntryOwnedByOffice(l, state.c || []) && !isIntercompanyEntry(l, state.c || []);
+    }
+    return isLedgerEntryOwnedByCompany(l, state.c || [], client.id);
+  });
+  let pagarEmAberto = 0;
+  let pagarVencido = 0;
+  let pagarPagoMes = 0;
+  let pagarAbertosCount = 0;
+  let receberEmAberto = 0;
+  let receberVencido = 0;
+  let receberRecebidoMes = 0;
+  let receberAbertosCount = 0;
+
+  for (const entry of ownLedgerEntries) {
+    const rem = getEntryRemainingAmount(entry);
+    const realized = getEntryRealizedEntries(entry);
+    if (entry.tipo === 'p') {
+      if (rem > 0) {
+        pagarEmAberto = roundCurrency(pagarEmAberto + rem);
+        pagarAbertosCount += 1;
+        if (entry.venc && entry.venc < today) {
+          pagarVencido = roundCurrency(pagarVencido + rem);
+        }
+      }
+      for (const r of realized) {
+        if (r.data && r.data.startsWith(currentMonth)) {
+          pagarPagoMes = roundCurrency(pagarPagoMes + r.valor);
+        }
+      }
+    } else {
+      if (rem > 0) {
+        receberEmAberto = roundCurrency(receberEmAberto + rem);
+        receberAbertosCount += 1;
+        if (entry.venc && entry.venc < today) {
+          receberVencido = roundCurrency(receberVencido + rem);
+        }
+      }
+      for (const r of realized) {
+        if (r.data && r.data.startsWith(currentMonth)) {
+          receberRecebidoMes = roundCurrency(receberRecebidoMes + r.valor);
+        }
+      }
+    }
+  }
+
+  // Include external client's own Portal bills (clientFinancialBills) when not self-office
+  if (!selfOffice) {
+    const ownPortalBills = (state.clientFinancialBills || []).filter(
+      (b) => b.cli === client.id && !b.canceladoEm,
+    );
+    for (const bill of ownPortalBills) {
+      const paidAmt = bill.baixas?.length
+        ? bill.baixas.reduce((acc, s) => acc + Number(s.valor || 0), 0)
+        : bill.pagoEm
+          ? Number(bill.valor || 0)
+          : Number(bill.valorPago || 0);
+      const rem = bill.pagoEm ? 0 : roundCurrency(Math.max(0, Number(bill.valor || 0) - paidAmt));
+      const billSettlements = bill.baixas?.length
+        ? bill.baixas
+        : bill.pagoEm
+          ? [{ data: bill.pagoEm, valor: Number(bill.valor || 0) }]
+          : [];
+      if (bill.tipo === 'pagar') {
+        if (rem > 0) {
+          pagarEmAberto = roundCurrency(pagarEmAberto + rem);
+          pagarAbertosCount += 1;
+          if (bill.vencimento && bill.vencimento < today) {
+            pagarVencido = roundCurrency(pagarVencido + rem);
+          }
+        }
+        for (const s of billSettlements) {
+          if (s.data && s.data.startsWith(currentMonth)) {
+            pagarPagoMes = roundCurrency(pagarPagoMes + roundCurrency(s.valor));
+          }
+        }
+      } else {
+        if (rem > 0) {
+          receberEmAberto = roundCurrency(receberEmAberto + rem);
+          receberAbertosCount += 1;
+          if (bill.vencimento && bill.vencimento < today) {
+            receberVencido = roundCurrency(receberVencido + rem);
+          }
+        }
+        for (const s of billSettlements) {
+          if (s.data && s.data.startsWith(currentMonth)) {
+            receberRecebidoMes = roundCurrency(receberRecebidoMes + roundCurrency(s.valor));
+          }
+        }
       }
     }
   }
@@ -997,6 +1104,16 @@ export const buildIndividualClientDashboard = (
       titulosVencidosCount,
       recebidoNoMes,
       proximoVencimento,
+    },
+    ownFinancials: {
+      pagarEmAberto,
+      pagarVencido,
+      pagarPagoMes,
+      pagarAbertosCount,
+      receberEmAberto,
+      receberVencido,
+      receberRecebidoMes,
+      receberAbertosCount,
     },
     accounting: {
       journalCount: clientJournals.length,

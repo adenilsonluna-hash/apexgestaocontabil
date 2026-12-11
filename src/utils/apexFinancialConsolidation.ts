@@ -15,6 +15,7 @@ import {
 } from './finance';
 import { todayIso } from './format';
 import { isIntercompanyEntry } from './intercompany';
+import { isLedgerEntryOwnedByCompany, isLedgerEntryOwnedByOffice } from './companyScope';
 import {
   SYNCED_LEDGER_PORTAL_BILL_PREFIX,
   SYNCED_PAYABLE_BK_PREFIX,
@@ -361,16 +362,17 @@ export function buildApexConsolidatedFinancials(
   const allContracts = state.m || [];
 
   // Office ledger entries relevant to APEX consolidation:
-  // - All receivables (`tipo === 'r'`) represent revenues of APEX office (intercompany handled separately)
-  // - All payables linked to APEX (`cli === selfId || !cli`) represent office expenses of APEX
+  // Strictly APEX-owned entries ONLY (external clients' payables and client-owned receivables NEVER enter here).
   const officeLedgerNonIntercompany = allLedger.filter((entry) => {
     if (isIntercompanyEntry(entry, clients)) return false;
-    if (entry.tipo === 'r') return true;
-    return !entry.cli || (Boolean(selfId) && entry.cli === selfId);
+    return isLedgerEntryOwnedByOffice(entry, clients);
   });
 
   const intercompanyReceivables = allLedger.filter(
-    (entry) => entry.tipo === 'r' && isIntercompanyEntry(entry, clients),
+    (entry) =>
+      entry.tipo === 'r' &&
+      isLedgerEntryOwnedByOffice(entry, clients) &&
+      isIntercompanyEntry(entry, clients),
   );
 
   // Deduplicate manual APEX Livro Caixa entries against realized office ledger entries
@@ -546,9 +548,9 @@ export function buildApexConsolidatedFinancials(
         clientContracts.reduce((sum, m) => sum + Number(m.valor || 0), 0),
       );
 
-      // Relationship with APEX office (receivables billed to this client)
+      // Relationship with APEX office (receivables billed BY APEX to this client — never client's own receivables)
       const clientOfficeRecs = allLedger.filter(
-        (l) => l.tipo === 'r' && l.cli === client.id,
+        (l) => l.tipo === 'r' && isLedgerEntryOwnedByOffice(l, clients) && l.cli === client.id,
       );
       let recebidoPeloEscritorio = 0;
       let aReceberEmAberto = 0;
@@ -610,6 +612,29 @@ export function buildApexConsolidatedFinancials(
             contasPagarPropriasAberto = roundCurrency(contasPagarPropriasAberto + v);
           }
         }
+        // Also include this external company's own Contas a Pagar and Contas a Receber from state.l
+        const ownLedgerEntries = allLedger.filter((l) =>
+          isLedgerEntryOwnedByCompany(l, clients, client.id),
+        );
+        for (const l of ownLedgerEntries) {
+          const rem = getEntryRemainingAmount(l);
+          if (rem > 0) {
+            if (l.tipo === 'r') {
+              contasReceberPropriasAberto = roundCurrency(contasReceberPropriasAberto + rem);
+            } else {
+              contasPagarPropriasAberto = roundCurrency(contasPagarPropriasAberto + rem);
+            }
+          }
+          for (const r of getEntryRealizedEntries(l)) {
+            if (!isDateInRange(r.data, periodStart, periodEnd)) continue;
+            const rv = roundCurrency(r.valor);
+            if (l.tipo === 'r') {
+              entradasProprias = roundCurrency(entradasProprias + rv);
+            } else {
+              saidasProprias = roundCurrency(saidasProprias + rv);
+            }
+          }
+        }
       }
 
       return {
@@ -641,10 +666,7 @@ export function buildApexConsolidatedFinancials(
   const rawStatementRows: Array<Omit<ConsolidatedStatementRow, 'saldoAcumulado'>> = [];
 
   const statementLedgerSource = options.includeIntercompanyInStatement
-    ? allLedger.filter(
-        (entry) =>
-          entry.tipo === 'r' || !entry.cli || (Boolean(selfId) && entry.cli === selfId),
-      )
+    ? allLedger.filter((entry) => isLedgerEntryOwnedByOffice(entry, clients))
     : officeLedgerNonIntercompany;
 
   for (const entry of statementLedgerSource) {

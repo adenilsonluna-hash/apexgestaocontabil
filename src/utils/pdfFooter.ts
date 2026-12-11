@@ -1,7 +1,7 @@
 import { jsPDF } from 'jspdf';
-import { PdfFooterAlignment, PdfFooterConfig, ProviderConfig } from '../types/apex';
-import { formatStructuredAddress } from './address';
-import { formatEmissionDateTimeBr } from './reportIdentity';
+import { PdfFooterAlignment, PdfFooterConfig, ProviderConfig } from '../types/apex.js';
+import { formatStructuredAddress } from './address.js';
+import { formatEmissionDateTimeBr } from './reportIdentity.js';
 
 export const DEFAULT_PDF_FOOTER: Required<PdfFooterConfig> = {
   ativo: true,

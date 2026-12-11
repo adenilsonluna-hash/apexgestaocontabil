@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { OfficialApiProviderId } from './certidoesApiProviders.ts';
+import type { OfficialApiProviderId } from './certidoesApiProviders.js';
 
 export type CredentialSource = 'cofre_servidor' | 'variavel_ambiente' | 'nao_configurada';
 

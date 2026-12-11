@@ -1,10 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { resolveServerDataDir } from './runtimePaths.ts';
+import { resolveServerDataDir } from './runtimePaths.js';
 import type {
   ClientTutorialAccessConfig,
   TutorialModuleId,
-} from '../types/apex';
+} from '../types/apex.js';
 import {
   getClientEligibleModules,
   getClientEligibleTutorials,
@@ -12,7 +12,7 @@ import {
   getTutorialModuleById,
   isClientEligibleScope,
   TUTORIAL_CATALOG_VERSION,
-} from '../utils/tutorialCatalog';
+} from '../utils/tutorialCatalog.js';
 
 export interface StoredClientTutorialPolicy {
   clientId: string;

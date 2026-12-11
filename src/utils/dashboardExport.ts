@@ -18,6 +18,8 @@ import {
 } from './finance';
 import { brl, formatDate, lastMonths, monthLabel, nextMonths } from './format';
 import { buildRecurringTaskAlerts } from './recurringTasks';
+import { filterScopedDashboardLedgerEntries } from './companyScope';
+import { isSelfOfficeClient } from './selfOfficeClient';
 import {
   buildDashboardTaxAlerts,
   DEFAULT_TAX_TOLERANCE_DAYS,
@@ -135,10 +137,19 @@ export const buildDashboardExportPayload = (
 
   const selfClient = overview.selfOffice.client;
   const trendClientId = activeClient?.id || selfClient?.id || null;
+  const scopedLedger = filterScopedDashboardLedgerEntries(state, activeClient?.id || null, {
+    includeIntercompany: false,
+  });
+  const scopedContracts = activeClient && !isSelfOfficeClient(activeClient)
+    ? []
+    : (state.m || []).filter((m) => {
+        const owner = state.c.find((c) => c.id === m.cli);
+        return !(owner && isSelfOfficeClient(owner));
+      });
 
   const cashFlowTrend6m = buildCashFlowComparisonTrend({
     bookkeepingEntries: state.bookkeepingEntries,
-    ledgerEntries: state.l,
+    ledgerEntries: scopedLedger,
     clientId: trendClientId,
     today,
     monthsCount: 6,
@@ -146,7 +157,7 @@ export const buildDashboardExportPayload = (
 
   const cashFlowTrend12m = buildCashFlowComparisonTrend({
     bookkeepingEntries: state.bookkeepingEntries,
-    ledgerEntries: state.l,
+    ledgerEntries: scopedLedger,
     clientId: trendClientId,
     today,
     monthsCount: 12,
@@ -155,12 +166,12 @@ export const buildDashboardExportPayload = (
   const activeCashFlowTrend = miniTrendWindow === 12 ? cashFlowTrend12m : cashFlowTrend6m;
 
   const monthsSeries = lastMonths(chartWindow, new Date(`${today}T12:00:00`));
-  const officeCashFlowSeries = buildCashFlowSeries(state.l, monthsSeries, cashFlowBasis);
+  const officeCashFlowSeries = buildCashFlowSeries(scopedLedger, monthsSeries, cashFlowBasis);
 
   const nextSixMonths = nextMonths(6, new Date(`${today}T12:00:00`));
   const forecastSeries = buildForecastCashFlowSeries(
-    state.l,
-    state.m || [],
+    scopedLedger,
+    scopedContracts,
     nextSixMonths,
     forecastIncludeContracts,
   );
@@ -207,7 +218,7 @@ export const buildDashboardExportPayload = (
   }));
 
   const dueSoonSummary = getDueSoonSummary(
-    state.l,
+    scopedLedger,
     today,
     overview.receivableAlertDays,
     overview.payableAlertDays,

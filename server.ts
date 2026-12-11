@@ -2,15 +2,15 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createApiApp } from './src/server/createApiApp.ts';
+import { createApiApp } from './src/server/createApiApp.js';
 import {
   startIntelligenceCronWorker,
   stopIntelligenceCronWorker,
-} from './src/server/intelligenceCurator.ts';
+} from './src/server/intelligenceCurator.js';
 import {
   autoRestoreWhatsappSessionIfPaired,
   shutdownWhatsappBridge,
-} from './src/server/whatsappQrService.ts';
+} from './src/server/whatsappQrService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

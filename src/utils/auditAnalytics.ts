@@ -1,4 +1,4 @@
-import { AuditLogItem } from '../types/apex';
+import { AuditLogItem } from '../types/apex.js';
 
 export type AuditCriticalCategory =
   | 'exclusoes'

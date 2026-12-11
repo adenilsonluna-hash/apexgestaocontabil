@@ -1,5 +1,5 @@
-import { Accountant, AppState, ProviderConfig } from '../types/apex';
-import { todayIso, uid } from './format';
+import { Accountant, AppState, ProviderConfig } from '../types/apex.js';
+import { todayIso, uid } from './format.js';
 
 export interface ResolvedDocumentAccountant {
   id: string;

@@ -1,5 +1,5 @@
-import type { CertidaoSearchKind, CertidaoTypeId } from '../types/apex.ts';
-import { normalizeUf } from '../utils/certidoes.ts';
+import type { CertidaoSearchKind, CertidaoTypeId } from '../types/apex.js';
+import { normalizeUf } from '../utils/certidoes.js';
 
 export type OfficialApiProviderId = 'serpro' | 'infosimples';
 

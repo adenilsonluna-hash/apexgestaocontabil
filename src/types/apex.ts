@@ -1,4 +1,4 @@
-import type { CrmApexState } from './crmApex';
+import type { CrmApexState } from './crmApex.js';
 
 export type UserRole =
   | 'comum'
@@ -364,6 +364,12 @@ export interface LedgerEntry {
   pixTipo?: string;
   pixChave?: string;
   pagamentoDetalhes?: string;
+  /**
+   * Exclusive owning company ID (`empresa_id`) of this financial entry.
+   * - APEX office entries (including honorários billed by APEX to clients): self-office ID (`apex-proprio`).
+   * - External client companies' own payables or receivables: that client's `Client.id`.
+   */
+  ownerCompanyId?: string;
   cli?: string | null;
   avulsoPagador?: ReceiptPayerOverride;
   forn?: string;

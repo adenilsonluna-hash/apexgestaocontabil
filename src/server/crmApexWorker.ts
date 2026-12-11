@@ -3,7 +3,7 @@ import {
   buildAiParamsDirective,
   normalizeAiGenerationParams,
   supportsDirectSamplingConfig,
-} from '../utils/crmAiParams';
+} from '../utils/crmAiParams.js';
 
 export type CrmCopilotAction = 'summarize' | 'fix_tone' | 'suggest_reply' | 'auto_reply';
 

@@ -1,4 +1,4 @@
-import type { StructuredAddress } from '../types/apex.ts';
+import type { StructuredAddress } from '../types/apex.js';
 
 export const BRAZIL_UFS = [
   'AC', 'AL', 'AM', 'AP', 'BA', 'CE', 'DF', 'ES', 'GO',

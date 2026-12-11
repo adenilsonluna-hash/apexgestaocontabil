@@ -6,19 +6,19 @@ import type {
   Client,
   StructuredAddress,
   TaxRegime,
-} from '../types/apex.ts';
+} from '../types/apex.js';
 import {
   formatCnpj,
   formatCpf,
   onlyDigits,
   validateCnpj,
   validateCpf,
-} from './brDocuments.ts';
+} from './brDocuments.js';
 import {
   lookupCnpjReceitaFederal,
   lookupCpfReceitaFederal,
   type RfbCnpjData,
-} from './receitaFederal.ts';
+} from './receitaFederal.js';
 
 export interface StateSefazPortal {
   uf: string;

@@ -159,6 +159,13 @@ export function IndividualClientDashboardPanel({
                     </span>
                   ) : null}
                 </div>
+                {(dash.ownFinancials.pagarEmAberto > 0 ||
+                  dash.ownFinancials.receberEmAberto > 0) && (
+                  <div className="text-[11px] font-mono-num text-[#5A6D88] dark:text-[#8FA4C2] pt-1 border-t border-[#EDF2FA] dark:border-[#192C4A]">
+                    Próprio: Receber {brl(dash.ownFinancials.receberEmAberto)} · Pagar{' '}
+                    {brl(dash.ownFinancials.pagarEmAberto)}
+                  </div>
+                )}
               </>
             )}
           </div>

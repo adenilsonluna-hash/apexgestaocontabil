@@ -2,7 +2,7 @@ import type {
   AccountantPortalCategory,
   AccountantPortalLink,
   Client,
-} from '../types/apex';
+} from '../types/apex.js';
 
 export interface PortalCategoryMeta {
   id: AccountantPortalCategory;

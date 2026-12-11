@@ -1,15 +1,15 @@
-import { APEX_LOGO_DARK } from '../assets/apexLogos';
+import { APEX_LOGO_DARK } from '../assets/apexLogos.js';
 import {
   AppState,
   Client,
   ProviderConfig,
   ReportEmissionContext,
-} from '../types/apex';
-import { ResolvedDocumentAccountant, resolveDocumentAccountant } from './accountants';
-import { formatStructuredAddress } from './address';
-import { resolveClientBrand, resolveOfficeDocumentBrand } from './brandMedia';
-import { formatDate } from './format';
-import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient';
+} from '../types/apex.js';
+import { ResolvedDocumentAccountant, resolveDocumentAccountant } from './accountants.js';
+import { formatStructuredAddress } from './address.js';
+import { resolveClientBrand, resolveOfficeDocumentBrand } from './brandMedia.js';
+import { formatDate } from './format.js';
+import { isSelfOfficeClient, SELF_OFFICE_CLIENT_ID } from './selfOfficeClient.js';
 
 export interface ResolvedReportIdentity {
   context: ReportEmissionContext;

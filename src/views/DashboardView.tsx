@@ -34,6 +34,8 @@ import {
 } from '../types/apex';
 import { buildApexCommandCenterMetrics } from '../utils/apexCommandCenter';
 import { buildDashboardOverview } from '../utils/dashboardMetrics';
+import { filterScopedDashboardLedgerEntries } from '../utils/companyScope';
+import { isSelfOfficeClient } from '../utils/selfOfficeClient';
 import { computeExecutiveMarginMetrics } from '../utils/executivePresentation';
 import {
   buildCashFlowSeries,
@@ -198,13 +200,29 @@ export function DashboardView({
   const [alertTab, setAlertTab] = useState<AlertQueueTab>(defaultAlertTab);
   const alertCenterRef = useRef<HTMLElement | null>(null);
 
+  const scopedLedgerForCharts = useMemo(
+    () =>
+      filterScopedDashboardLedgerEntries(state, activeClient?.id || null, {
+        includeIntercompany: false,
+      }),
+    [state, activeClient?.id],
+  );
+  const scopedContractsForForecast = useMemo(() => {
+    if (activeClient && !isSelfOfficeClient(activeClient)) return [];
+    const clientsById = new Map(state.c.map((c) => [c.id, c]));
+    return (state.m || []).filter((m) => {
+      const owner = clientsById.get(m.cli);
+      return !(owner && isSelfOfficeClient(owner));
+    });
+  }, [state.c, state.m, activeClient]);
+
   const monthsSeries = useMemo(
     () => lastMonths(chartWindow, new Date(`${today}T12:00:00`)),
     [chartWindow, today],
   );
   const cashFlowData = useMemo(
-    () => buildCashFlowSeries(state.l, monthsSeries, cashFlowBasis),
-    [state.l, monthsSeries, cashFlowBasis],
+    () => buildCashFlowSeries(scopedLedgerForCharts, monthsSeries, cashFlowBasis),
+    [scopedLedgerForCharts, monthsSeries, cashFlowBasis],
   );
   const nextSixMonths = useMemo(
     () => nextMonths(6, new Date(`${today}T12:00:00`)),
@@ -213,12 +231,12 @@ export function DashboardView({
   const forecastData = useMemo(
     () =>
       buildForecastCashFlowSeries(
-        state.l,
-        state.m || [],
+        scopedLedgerForCharts,
+        scopedContractsForForecast,
         nextSixMonths,
         forecastIncludeContracts,
       ),
-    [state.l, state.m, nextSixMonths, forecastIncludeContracts],
+    [scopedLedgerForCharts, scopedContractsForForecast, nextSixMonths, forecastIncludeContracts],
   );
 
   const renderEntryRow = (l: LedgerEntry, showSupplier: boolean) => {
@@ -714,7 +732,7 @@ export function DashboardView({
       {/* 2.8 Executive Operational Cash Flow KPI Summary (Current Month vs. Previous Month MoM %) */}
       <OperationalCashFlowKpiBanner
         bookkeepingEntries={state.bookkeepingEntries}
-        ledgerEntries={state.l}
+        ledgerEntries={scopedLedgerForCharts}
         clientId={activeClient?.id || selfClient?.id || null}
         scopeName={activeClient?.nome || officeName}
         today={today}
@@ -940,7 +958,7 @@ export function DashboardView({
         <div className="xl:col-span-5 min-w-0 flex flex-col gap-5">
           <CashFlowTrendMiniChart
             bookkeepingEntries={state.bookkeepingEntries}
-            ledgerEntries={state.l}
+            ledgerEntries={scopedLedgerForCharts}
             clientId={activeClient?.id || selfClient?.id || null}
             today={today}
             windowMonths={miniTrendWindow}
@@ -1179,7 +1197,7 @@ export function DashboardView({
             {alertTab === 'vencimentos' && (
               overview.dueSoonCount > 0 ? (
                 <DueSoonAlert
-                  entries={state.l}
+                  entries={scopedLedgerForCharts}
                   clients={state.c}
                   today={today}
                   payableDaysAhead={overview.payableAlertDays}

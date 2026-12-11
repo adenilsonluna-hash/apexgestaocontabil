@@ -5,10 +5,10 @@ import {
   ContractPartnerInput,
   ContractTemplateType,
   ProviderConfig,
-} from '../types/apex';
-import { ResolvedDocumentAccountant } from './accountants';
-import { buildRobustAccountingLegalClauses } from './accountingContractLegalModel';
-import { brl, dateExtended, todayIso, uid } from './format';
+} from '../types/apex.js';
+import { ResolvedDocumentAccountant } from './accountants.js';
+import { buildRobustAccountingLegalClauses } from './accountingContractLegalModel.js';
+import { brl, dateExtended, todayIso, uid } from './format.js';
 
 export interface ContractAlterationMeta {
   id: ContractAlterationOption;

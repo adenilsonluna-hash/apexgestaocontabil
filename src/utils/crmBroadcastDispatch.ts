@@ -4,9 +4,9 @@ import type {
   CrmContactDispatchRecord,
   CrmContactSource,
   CrmScheduledBroadcast,
-} from '../types/crmApex';
-import { canonicalPhoneMatchKey } from './crmContactsSync';
-import type { ResolvedBroadcastRecipient } from './crmScheduledBroadcasts';
+} from '../types/crmApex.js';
+import { canonicalPhoneMatchKey } from './crmContactsSync.js';
+import type { ResolvedBroadcastRecipient } from './crmScheduledBroadcasts.js';
 
 function localNormalizePhone(raw: string): { digits: string; formatted: string } {
   const onlyDigits = String(raw || '').replace(/\D/g, '');

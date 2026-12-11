@@ -1,4 +1,4 @@
-import type { TaxRegime } from '../types/apex.ts';
+import type { TaxRegime } from '../types/apex.js';
 
 export type DocumentKind = 'cnpj' | 'cpf' | 'outro';
 export type PhoneKind = 'celular' | 'fixo' | 'auto';

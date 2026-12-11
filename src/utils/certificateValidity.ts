@@ -1,5 +1,5 @@
-import type { HostedA1CertificateMeta } from '../types/apex.ts';
-import { onlyDigits, validateCnpj, validateCpf } from './brDocuments.ts';
+import type { HostedA1CertificateMeta } from '../types/apex.js';
+import { onlyDigits, validateCnpj, validateCpf } from './brDocuments.js';
 
 export type CertificateValidityStatus =
   | 'valido'

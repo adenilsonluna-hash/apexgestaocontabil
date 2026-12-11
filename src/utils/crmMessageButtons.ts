@@ -3,7 +3,7 @@ import type {
   CrmConversation,
   CrmMessageButton,
   CrmMessageButtonAction,
-} from '../types/crmApex';
+} from '../types/crmApex.js';
 
 export interface FirstContactButtonPreset {
   id: string;

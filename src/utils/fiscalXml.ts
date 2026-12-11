@@ -2,8 +2,8 @@ import {
   FiscalInvoice,
   FiscalInvoiceDirection,
   TaxRegime,
-} from '../types/apex';
-import { brl, todayIso, uid } from './format';
+} from '../types/apex.js';
+import { brl, todayIso, uid } from './format.js';
 
 const roundCurrency = (v: number): number =>
   Math.round((Number(v) || 0) * 100) / 100;

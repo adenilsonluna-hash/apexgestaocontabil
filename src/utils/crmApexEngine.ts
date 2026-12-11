@@ -1,4 +1,4 @@
-import type { Client } from '../types/apex';
+import type { Client } from '../types/apex.js';
 import {
   CrmAiAgent,
   CrmAiToneOfVoice,
@@ -17,40 +17,40 @@ import {
   CrmMessage,
   CrmPipelineStage,
   CrmScheduledBroadcast,
-} from '../types/crmApex';
-import { uid } from './format';
-import { createDefaultWhatsappLines, normalizeWhatsappLines } from './crmWhatsappMulti';
-import { normalizeSectorRoutingRules } from './crmSectorRouting';
-import { normalizeCrmAppointments } from './crmAgenda';
+} from '../types/crmApex.js';
+import { uid } from './format.js';
+import { createDefaultWhatsappLines, normalizeWhatsappLines } from './crmWhatsappMulti.js';
+import { normalizeSectorRoutingRules } from './crmSectorRouting.js';
+import { normalizeCrmAppointments } from './crmAgenda.js';
 import {
   createDefaultOverflowRules,
   createSeededOverflowAssignments,
   normalizeOverflowAssignments,
   normalizeOverflowRules,
-} from './crmWhatsappOverflow';
+} from './crmWhatsappOverflow.js';
 import {
   clampAiMaxOutputTokens,
   clampAiTemperature,
   DEFAULT_AI_MAX_OUTPUT_TOKENS,
   DEFAULT_AI_TEMPERATURE,
   normalizeAiGenerationParams,
-} from './crmAiParams';
+} from './crmAiParams.js';
 import {
   createDefaultAiSystemInstructions,
   normalizeAiSystemInstructions,
-} from './crmSystemInstructions';
-import { createSeededScheduledBroadcasts } from './crmScheduledBroadcasts';
-import { canonicalPhoneMatchKey } from './crmContactsSync';
+} from './crmSystemInstructions.js';
+import { createSeededScheduledBroadcasts } from './crmScheduledBroadcasts.js';
+import { canonicalPhoneMatchKey } from './crmContactsSync.js';
 import {
   createDefaultBusinessProfile,
   getNichePreset,
   getSubnichesForNiche,
-} from './crmNiches';
+} from './crmNiches.js';
 import {
   createDefaultAutoResponderSchedule,
   normalizeAutoResponderSchedule,
-} from './crmAutoResponderSchedule';
-import { buildDispatchedContactsRegistry } from './crmBroadcastDispatch';
+} from './crmAutoResponderSchedule.js';
+import { buildDispatchedContactsRegistry } from './crmBroadcastDispatch.js';
 
 export interface CrmAiTonePresetMeta {
   id: CrmAiToneOfVoice;

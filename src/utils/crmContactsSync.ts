@@ -1,6 +1,6 @@
-import { CrmContact, CrmContactSource } from '../types/crmApex';
-import { getInitials, normalizeWhatsappPhone } from './crmApexEngine';
-import { uid } from './format';
+import { CrmContact, CrmContactSource } from '../types/crmApex.js';
+import { getInitials, normalizeWhatsappPhone } from './crmApexEngine.js';
+import { uid } from './format.js';
 
 export interface ImportedContactCandidate {
   name: string;

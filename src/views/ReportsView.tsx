@@ -11,7 +11,10 @@ import {
   getEntryRemainingAmount,
   PAYMENT_METHODS,
 } from '../utils/finance';
-import { scopeAppStateToClient } from '../utils/companyScope';
+import {
+  filterOfficeOwnedLedgerEntries,
+  scopeAppStateToClient,
+} from '../utils/companyScope';
 import { isSelfOfficeClient } from '../utils/selfOfficeClient';
 import {
   AnnualBasis,
@@ -142,9 +145,13 @@ export function ReportsView({
           ...scopeAppStateToClient(state, activeClientId),
           c: state.c,
           m: state.m,
+          l: filterOfficeOwnedLedgerEntries(state.l, state.c, { includeIntercompany: false }),
         }
       : scopeAppStateToClient(state, activeClientId)
-    : state;
+    : {
+        ...state,
+        l: filterOfficeOwnedLedgerEntries(state.l, state.c, { includeIntercompany: false }),
+      };
   const effectivePersonFilter = activeClientId && !isSelfOfficeSelected ? '' : personFilter;
 
   const annualSummary = buildAnnualComparisonData(
