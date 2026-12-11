@@ -65,8 +65,9 @@ import { AddressFields } from './AddressFields';
 import {
   applyDocumentFinalizationSignatures,
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import {
   DocumentFinalizeSignModal,
   DocumentSigningOptionsPanel,
@@ -118,6 +119,11 @@ export function ReceiptsHubWorkspace({
   onNotify,
 }: ReceiptsHubWorkspaceProps) {
   const today = todayIso();
+  const {
+    currentUser: signingUser,
+    isInternalOfficeUser,
+    onRecordDocumentSigningAudit,
+  } = useSigningUser();
   const [search, setSearch] = useState('');
   const [modelId, setModelId] = useState<CommercialDocumentModelId>(() =>
     state.config.prest.receiptModel
@@ -848,10 +854,14 @@ export function ReceiptsHubWorkspace({
       const signSummary: string[] = [];
 
       if (selection.useManualSignature || selection.useDigitalCertificate) {
-        const resolvedManual = resolveCompanyManualSignature(
-          signingCompany,
-          state.config.prest,
-        );
+        const resolved = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: signingCompany,
+          provider: state.config.prest,
+          isInternalOfficeUser,
+          preferredScope: selection.manualSignatureScope,
+        });
+        const resolvedManual = resolved.active;
         const selectedCert =
           hostedCerts.find((c) => c.id === selection.certificateId) || hostedCerts[0] || null;
         const signed = await applyDocumentFinalizationSignatures({
@@ -866,16 +876,30 @@ export function ReceiptsHubWorkspace({
           certificateId: selection.certificateId || selectedCert?.id,
           selectedCertificate: selectedCert,
           signerName:
+            resolvedManual?.signerName ||
             signingCompany?.assinaturaManualNome ||
             signingCompany?.nome ||
             state.config.prest.contador ||
             state.config.prest.nome,
-          signerDoc: signingCompany?.doc || state.config.prest.cpf,
+          signerDoc: resolvedManual?.signerDoc || signingCompany?.doc || state.config.prest.cpf,
           location: state.config.prest.cidade || 'Brasil',
         });
         finalBlob = signed.blob;
         finalFilename = signed.filename;
-        if (signed.signedManually) signSummary.push('assinatura manual');
+        if (signed.signedManually && resolvedManual) {
+          signSummary.push(
+            resolvedManual.source === 'user'
+              ? `assinatura manual individual (${resolvedManual.signerName})`
+              : 'assinatura manual',
+          );
+          onRecordDocumentSigningAudit?.({
+            documentLabel: `Recibo nº ${row.numero}`,
+            signatureSource: resolvedManual.source,
+            signerName: resolvedManual.signerName,
+            companyId: signingCompany?.id,
+            companyName: signingCompany?.nome || state.config.prest.nome,
+          });
+        }
         if (signed.signedDigitally) signSummary.push('certificado digital');
         if (signed.digitalWarning) {
           onNotify(signed.digitalWarning, true);
@@ -954,7 +978,12 @@ export function ReceiptsHubWorkspace({
       </div>
 
       {(() => {
-        const activeManualSig = resolveCompanyManualSignature(issuerClient, state.config.prest);
+        const activeManualSig = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: issuerClient,
+          provider: state.config.prest,
+          isInternalOfficeUser,
+        }).active;
         const docAccountant = issuerClient ? undefined : resolveDocumentAccountant(state);
         const previewRow = filtered[0] || rows[0];
         const previewBrand = issuerClient?.nome || state.config.prest.nome;

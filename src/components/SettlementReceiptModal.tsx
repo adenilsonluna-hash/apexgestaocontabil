@@ -16,8 +16,9 @@ import {
 } from '../types/apex';
 import {
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import { brl, formatDate } from '../utils/format';
 import { blobToUint8Array } from '../utils/pdfSignatureStamp';
 import { persistA3PlacementInState } from '../utils/a3PlacementCoords';
@@ -63,6 +64,11 @@ export function SettlementReceiptModal({
   onPreviewFile,
   onNotify,
 }: SettlementReceiptModalProps) {
+  const {
+    currentUser: signingUser,
+    isInternalOfficeUser,
+    onRecordDocumentSigningAudit,
+  } = useSigningUser();
   const [hostedCerts, setHostedCerts] = useState<HostedA1CertificateMeta[]>([]);
   const [selection, setSelection] = useState<DocumentSigningSelection>({
     useManualSignature: false,
@@ -89,12 +95,15 @@ export function SettlementReceiptModal({
     if (initialSelection) {
       setSelection(initialSelection);
     } else {
-      const manual = resolveCompanyManualSignature(
-        context.issuerCompany || undefined,
-        state.config.prest,
-      );
+      const resolved = resolveDocumentManualSignature({
+        currentUser: signingUser,
+        company: context.issuerCompany || undefined,
+        provider: state.config.prest,
+        isInternalOfficeUser,
+      });
       setSelection({
-        useManualSignature: Boolean(manual),
+        useManualSignature: Boolean(resolved.active),
+        manualSignatureScope: resolved.effectiveScope,
         useDigitalCertificate: false,
         certificateId: '',
       });
@@ -187,10 +196,27 @@ export function SettlementReceiptModal({
         ctx: context,
         selection,
         hostedCerts,
+        signingUser,
+        isInternalOfficeUser,
       });
 
       const signParts: string[] = [];
-      if (finalized.signedManually) signParts.push('assinatura manual');
+      if (finalized.signedManually) {
+        signParts.push(
+          finalized.manualSignatureSource === 'user' && finalized.manualSignerName
+            ? `assinatura manual individual (${finalized.manualSignerName})`
+            : 'assinatura manual',
+        );
+        if (finalized.manualSignatureSource && onRecordDocumentSigningAudit) {
+          onRecordDocumentSigningAudit({
+            documentLabel: `Recibo nº ${context.receiptNumber}`,
+            signatureSource: finalized.manualSignatureSource,
+            signerName: finalized.manualSignerName,
+            companyId: company?.id,
+            companyName: company?.nome || issuerLabel,
+          });
+        }
+      }
       if (finalized.signedDigitally) signParts.push('certificado digital A1');
       if (finalized.digitalWarning) {
         onNotify(finalized.digitalWarning, true);

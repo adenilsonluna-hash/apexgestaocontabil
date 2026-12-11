@@ -1,6 +1,7 @@
 import { AppState, Client, LedgerEntry } from '../types/apex';
 import { isSelfOfficeClient } from './selfOfficeClient';
 import { resolveCompanyCustomersForCompany } from './companyCustomers';
+import { stripOtherUsersManualSignatures } from './userManualSignature';
 
 /**
  * Checks whether a single financial ledger entry (Contas a Receber or Contas a Pagar)
@@ -63,6 +64,7 @@ export const requireCompanyScopedLedgerEntries = (
 export const scopeAppStateToClient = (
   state: AppState,
   clientId?: string | null,
+  options?: { viewerUserId?: string | null; canManageAllUsers?: boolean },
 ): AppState => {
   const cleanId = String(clientId || '').trim();
   if (!cleanId) return state;
@@ -70,9 +72,18 @@ export const scopeAppStateToClient = (
   const targetClient = state.c.find((c) => c.id === cleanId);
   if (!targetClient) return state;
 
+  const scopedTeam = options
+    ? stripOtherUsersManualSignatures(
+        (state.team || []).filter((m) => !m.empresaId || m.empresaId === cleanId),
+        options.viewerUserId,
+        Boolean(options.canManageAllUsers),
+      )
+    : state.team;
+
   return {
     ...state,
     c: [targetClient],
+    team: scopedTeam,
     m: (state.m || []).filter((m) => m.cli === cleanId),
     l: filterLedgerEntriesForCompany(state.l || [], state.c, cleanId),
     d: (state.d || []).filter((d) => d.cli === cleanId),
@@ -143,6 +154,7 @@ export const scopeAppStateToClient = (
 export const isolatePortalAppState = (
   state: AppState,
   clientId: string,
+  options?: { viewerUserId?: string | null; canManageAllUsers?: boolean },
 ): AppState => {
   const cleanId = String(clientId || '').trim();
   const targetClient = (state.c || []).find((c) => c.id === cleanId);
@@ -200,7 +212,10 @@ export const isolatePortalAppState = (
     };
   }
 
-  const scoped = scopeAppStateToClient(state, cleanId);
+  const scoped = scopeAppStateToClient(state, cleanId, {
+    viewerUserId: options?.viewerUserId,
+    canManageAllUsers: options?.canManageAllUsers ?? false,
+  });
   return {
     ...scoped,
     audit: [],

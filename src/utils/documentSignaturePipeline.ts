@@ -17,7 +17,9 @@ export interface ResolvedManualSignature {
   imageUrl: string;
   signerName: string;
   signerDoc?: string;
-  source: 'company' | 'office';
+  signerRole?: string;
+  signerUserId?: string;
+  source: 'user' | 'company' | 'office';
 }
 
 export interface CertificateMatchResult {
@@ -27,6 +29,7 @@ export interface CertificateMatchResult {
 
 export interface DocumentSigningSelection {
   useManualSignature: boolean;
+  manualSignatureScope?: 'user' | 'company';
   useDigitalCertificate: boolean;
   certificateId: string;
 }
@@ -696,6 +699,7 @@ export const stampManualSignatureOnPdf = async (
     signatureDataUrl: string;
     signerName?: string;
     signerDoc?: string;
+    signerRole?: string;
     signedDateLabel?: string;
     placement?: SignaturePlacement;
     /**
@@ -802,8 +806,11 @@ export const stampManualSignatureOnPdf = async (
 
   const signerText = toLatin1Safe((options.signerName || 'Assinatura do Responsável').slice(0, 42));
   const dateLabel = options.signedDateLabel || new Date().toLocaleDateString('pt-BR');
+  const roleOrDoc = [options.signerRole?.trim(), options.signerDoc?.trim()]
+    .filter(Boolean)
+    .join(' · ');
   const subText = toLatin1Safe(
-    options.signerDoc ? `${options.signerDoc} · ${dateLabel}` : `Assinatura manual · ${dateLabel}`,
+    roleOrDoc ? `${roleOrDoc} · ${dateLabel}` : `Assinatura manual · ${dateLabel}`,
   );
 
   const nameW = fontBold.widthOfTextAtSize(signerText, 6.8);
@@ -985,6 +992,7 @@ export const applyDocumentFinalizationSignatures = async (
       signatureDataUrl: input.manualSignature.imageUrl,
       signerName: input.manualSignature.signerName || input.signerName,
       signerDoc: input.manualSignature.signerDoc || input.signerDoc,
+      signerRole: input.manualSignature.signerRole,
       placement: input.manualPlacement || DEFAULT_MANUAL_PLACEMENT,
       mode: input.manualMode || 'inline_over_line',
       backgroundRgb: input.manualBackgroundRgb ?? [255, 255, 255],

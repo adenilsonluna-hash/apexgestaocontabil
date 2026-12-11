@@ -1,20 +1,22 @@
 import { ChangeEvent, useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   CheckCircle2,
   FileSignature,
+  Lock,
   PenTool,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Upload,
+  UserCheck,
 } from 'lucide-react';
 import { Client, HostedA1CertificateMeta, ProviderConfig } from '../types/apex';
 import {
   DocumentSigningSelection,
   matchCompanyA1Certificate,
   readImageFileAsPngDataUrl,
-  resolveCompanyManualSignature,
   ResolvedManualSignature,
 } from '../utils/documentSignaturePipeline';
 import {
@@ -28,11 +30,20 @@ import {
   validateA1Certificate,
 } from '../utils/certificateValidity';
 import { useMatchedSignatureUrl } from '../hooks/useMatchedSignatureUrl';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import {
+  ManualSignatureScope,
+  resolveDocumentManualSignature,
+  SigningUserProfile,
+  validateSignatureImageFile,
+} from '../utils/userManualSignature';
 import { Modal } from './Modal';
 
 export interface DocumentSigningOptionsPanelProps {
   company?: Client | null;
   provider?: ProviderConfig | null;
+  currentUserOverride?: SigningUserProfile | null;
+  isInternalOfficeUserOverride?: boolean;
   value: DocumentSigningSelection;
   onChange: (next: DocumentSigningSelection) => void;
   onQuickSaveManualSignature?: (imageUrl: string) => void;
@@ -46,6 +57,8 @@ export interface DocumentSigningOptionsPanelProps {
 export function DocumentSigningOptionsPanel({
   company,
   provider,
+  currentUserOverride,
+  isInternalOfficeUserOverride,
   value,
   onChange,
   onQuickSaveManualSignature,
@@ -56,28 +69,64 @@ export function DocumentSigningOptionsPanel({
   onNotify,
 }: DocumentSigningOptionsPanelProps) {
   const quickUploadId = useId();
+  const signingCtx = useSigningUser();
+  const activeUser =
+    currentUserOverride !== undefined ? currentUserOverride : signingCtx.currentUser;
+  const isInternalOfficeUser =
+    isInternalOfficeUserOverride !== undefined
+      ? isInternalOfficeUserOverride
+      : signingCtx.isInternalOfficeUser;
+
   const [certs, setCerts] = useState<HostedA1CertificateMeta[]>([]);
   const [loadingCerts, setLoadingCerts] = useState(false);
-  const [localSignatureUrl, setLocalSignatureUrl] = useState<string | undefined>(undefined);
+  const [localCompanySigUrl, setLocalCompanySigUrl] = useState<string | undefined>(undefined);
+  const [localUserSigUrl, setLocalUserSigUrl] = useState<string | undefined>(undefined);
   const [uploadingQuick, setUploadingQuick] = useState(false);
 
-  const manualSignature: ResolvedManualSignature | null = useMemo(() => {
-    if (localSignatureUrl) {
-      return {
-        imageUrl: localSignatureUrl,
-        signerName:
-          company?.assinaturaManualNome ||
-          company?.nome ||
-          provider?.assinaturaManualNome ||
-          provider?.contador ||
-          provider?.nome ||
-          'Responsável',
-        signerDoc: company?.doc || provider?.cpf,
-        source: company ? 'company' : 'office',
-      };
+  const effectiveUserForResolution: SigningUserProfile | null = useMemo(() => {
+    if (!activeUser) return null;
+    if (localUserSigUrl) {
+      return { ...activeUser, assinaturaManualUrl: localUserSigUrl };
     }
-    return resolveCompanyManualSignature(company, provider);
-  }, [company, provider, localSignatureUrl]);
+    return activeUser;
+  }, [activeUser, localUserSigUrl]);
+
+  const effectiveCompanyForResolution = useMemo(() => {
+    if (!localCompanySigUrl) return company;
+    if (company) {
+      return { ...company, assinaturaManualUrl: localCompanySigUrl };
+    }
+    return company;
+  }, [company, localCompanySigUrl]);
+
+  const effectiveProviderForResolution = useMemo(() => {
+    if (!localCompanySigUrl || company) return provider;
+    if (provider) {
+      return { ...provider, assinaturaManualUrl: localCompanySigUrl };
+    }
+    return provider;
+  }, [provider, company, localCompanySigUrl]);
+
+  const resolution = useMemo(
+    () =>
+      resolveDocumentManualSignature({
+        currentUser: effectiveUserForResolution,
+        company: effectiveCompanyForResolution,
+        provider: effectiveProviderForResolution,
+        isInternalOfficeUser,
+        preferredScope: value.manualSignatureScope,
+      }),
+    [
+      effectiveUserForResolution,
+      effectiveCompanyForResolution,
+      effectiveProviderForResolution,
+      isInternalOfficeUser,
+      value.manualSignatureScope,
+    ],
+  );
+
+  const activeScope: ManualSignatureScope = value.manualSignatureScope || resolution.effectiveScope;
+  const manualSignature: ResolvedManualSignature | null = resolution.active;
 
   const matchedManualSignatureUrl = useMatchedSignatureUrl(
     manualSignature?.imageUrl,
@@ -120,7 +169,10 @@ export function DocumentSigningOptionsPanel({
   useEffect(() => {
     if (!certs.length) return;
     const exists = certs.some((c) => c.id === value.certificateId);
-    if ((!exists || matchedCert.matchReason === 'company' || matchedCert.matchReason === 'document') && matchedCert.certificate) {
+    if (
+      (!exists || matchedCert.matchReason === 'company' || matchedCert.matchReason === 'document') &&
+      matchedCert.certificate
+    ) {
       if (value.certificateId !== matchedCert.certificate.id) {
         onChange({ ...value, certificateId: matchedCert.certificate.id });
       }
@@ -141,21 +193,59 @@ export function DocumentSigningOptionsPanel({
     ? getCertificateSituationCategory(selectedCertValidity)
     : null;
 
+  const handleScopeChange = (nextScope: ManualSignatureScope) => {
+    if (nextScope === 'user' && !resolution.userAuthorizedForCompany) {
+      onNotify?.(
+        'O uso da assinatura manual individual precisa ser liberado pelo Auditor Master na Área do Cliente.',
+      );
+      return;
+    }
+    onChange({
+      ...value,
+      useManualSignature: true,
+      manualSignatureScope: nextScope,
+    });
+  };
+
   const handleQuickUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      onNotify?.('Selecione uma imagem PNG, JPG ou WebP da assinatura.');
+    const validation = validateSignatureImageFile(file);
+    if (!validation.ok) {
+      onNotify?.(validation.error);
       return;
     }
     setUploadingQuick(true);
     try {
       const pngDataUrl = await readImageFileAsPngDataUrl(file);
-      setLocalSignatureUrl(pngDataUrl);
-      onQuickSaveManualSignature?.(pngDataUrl);
-      onChange({ ...value, useManualSignature: true });
-      onNotify?.('Assinatura manual carregada e pronta para aplicação no PDF.', true);
+      if (activeScope === 'user') {
+        if (!resolution.userAuthorizedForCompany) {
+          onNotify?.(
+            'A assinatura manual individual não está autorizada para esta empresa pelo Auditor Master.',
+          );
+          return;
+        }
+        if (signingCtx.onSaveOwnManualSignature) {
+          const saved = signingCtx.onSaveOwnManualSignature({
+            imageUrl: pngDataUrl,
+            signerName: activeUser?.assinaturaManualNome || activeUser?.nome,
+            company,
+          });
+          if (!saved.ok) {
+            onNotify?.(saved.error || 'Não foi possível salvar sua assinatura individual.');
+            return;
+          }
+        }
+        setLocalUserSigUrl(pngDataUrl);
+        onChange({ ...value, useManualSignature: true, manualSignatureScope: 'user' });
+        onNotify?.('Sua assinatura manual individual foi salva e pronta para aplicação no PDF.', true);
+      } else {
+        setLocalCompanySigUrl(pngDataUrl);
+        onQuickSaveManualSignature?.(pngDataUrl);
+        onChange({ ...value, useManualSignature: true, manualSignatureScope: 'company' });
+        onNotify?.('Assinatura manual institucional carregada e pronta para aplicação no PDF.', true);
+      }
     } catch (err) {
       onNotify?.(
         err instanceof Error ? err.message : 'Não foi possível ler a imagem da assinatura.',
@@ -164,6 +254,21 @@ export function DocumentSigningOptionsPanel({
       setUploadingQuick(false);
     }
   };
+
+  const canQuickUploadCurrentScope =
+    activeScope === 'user'
+      ? Boolean(activeUser && resolution.userAuthorizedForCompany)
+      : true;
+
+  const summaryLine = manualSignature
+    ? manualSignature.source === 'user'
+      ? `Assinatura individual de ${manualSignature.signerName}${manualSignature.signerRole ? ` (${manualSignature.signerRole})` : ''} pronta para este documento.`
+      : `Assinatura institucional (${manualSignature.source === 'company' ? 'cadastro da empresa' : 'cadastro do escritório'}) — ${manualSignature.signerName}.`
+    : activeScope === 'user'
+      ? resolution.userAuthorizedForCompany
+        ? 'Você ainda não cadastrou sua assinatura manual individual. Suba abaixo ou em Minha Assinatura Manual.'
+        : 'Assinatura individual bloqueada: solicite ao Auditor Master a liberação na Área do Cliente.'
+      : 'Nenhuma imagem institucional cadastrada ainda para esta empresa. Você pode subir agora ou no cadastro da empresa.';
 
   return (
     <div
@@ -191,7 +296,7 @@ export function DocumentSigningOptionsPanel({
       </div>
 
       <div className="grid grid-cols-1 gap-2">
-        {/* Option 1: Manual signature checkbox */}
+        {/* Option 1: Manual signature checkbox (Individual User vs Institutional Company — strictly separated) */}
         <div
           className={`rounded-lg border px-3 py-2.5 transition ${
             value.useManualSignature
@@ -205,68 +310,136 @@ export function DocumentSigningOptionsPanel({
               data-testid={`${testIdPrefix}-checkbox-manual`}
               checked={value.useManualSignature}
               onChange={(e) =>
-                onChange({ ...value, useManualSignature: e.target.checked })
+                onChange({
+                  ...value,
+                  useManualSignature: e.target.checked,
+                  manualSignatureScope: value.manualSignatureScope || resolution.effectiveScope,
+                })
               }
               className="mt-0.5 h-4 w-4 rounded accent-[#0B1F40] dark:accent-[#D4A437] cursor-pointer shrink-0"
             />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-[#0B1F40] dark:text-[#F1F3F8]">
                 <PenTool className="h-3.5 w-3.5 text-[#8C6A12] dark:text-[#D4A437] shrink-0" />
-                <span>Assinar com assinatura manual (imagem da empresa)</span>
+                <span>Assinar com assinatura manual (usuário responsável ou institucional)</span>
               </div>
               <p className="text-[11px] text-[#4B5A73] dark:text-[#9EB0CC] mt-0.5">
-                {manualSignature
-                  ? `Imagem pronta (${manualSignature.source === 'company' ? 'cadastro da empresa' : 'cadastro do escritório'}) — ${manualSignature.signerName}.`
-                  : 'Nenhuma imagem cadastrada ainda para esta empresa. Você pode subir agora ou no cadastro da empresa.'}
+                {summaryLine}
               </p>
             </div>
           </label>
 
           {value.useManualSignature && (
-            <div className="mt-2.5 pl-6 flex flex-wrap items-center justify-between gap-2">
-              {manualSignature ? (
-                <div className="flex items-center gap-3 rounded-lg bg-white px-3 py-2 shadow-[inset_0_0_0_1px_rgba(226,232,240,0.8)]">
-                  <div className="flex flex-col items-center justify-center min-w-[110px]">
-                    <img
-                      src={matchedManualSignatureUrl || manualSignature.imageUrl}
-                      alt="Assinatura manual"
-                      className="h-9 max-w-[130px] object-contain mx-auto border-0 shadow-none bg-transparent mix-blend-multiply"
-                    />
-                    <div className="w-full border-t border-[#334155]/50 mt-0.5" />
-                  </div>
-                  <span className="text-[10px] font-bold text-[#0E7A4F] inline-flex items-center gap-1">
-                    <CheckCircle2 className="h-3 w-3 shrink-0" />
-                    Centralizada e sem borda no PDF
-                  </span>
+            <div className="mt-2.5 pl-6 space-y-2.5">
+              {/* Clear separation selector: Individual User vs Institutional Company/Office */}
+              {activeUser && (
+                <div
+                  data-testid={`${testIdPrefix}-scope-selector`}
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <button
+                    type="button"
+                    data-testid={`${testIdPrefix}-scope-user`}
+                    disabled={!resolution.userAuthorizedForCompany}
+                    onClick={() => handleScopeChange('user')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      activeScope === 'user' && resolution.userAuthorizedForCompany
+                        ? 'border-[#0D9488] bg-[#F0FDFA] dark:bg-teal-950/50 text-[#0F766E] dark:text-teal-300'
+                        : !resolution.userAuthorizedForCompany
+                          ? 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 text-slate-400 cursor-not-allowed'
+                          : 'border-[#CBD5E1] dark:border-[#2A3E61] bg-[#F8FAFD] dark:bg-[#0D1A2E] text-[#4B5A73] dark:text-[#B3BFD3] hover:border-[#0D9488] cursor-pointer'
+                    }`}
+                  >
+                    {resolution.userAuthorizedForCompany ? (
+                      <UserCheck className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Lock className="h-3 w-3 shrink-0" />
+                    )}
+                    <span>
+                      Minha assinatura ({activeUser.nome.split(' ')[0]})
+                      {!resolution.userAuthorizedForCompany ? ' · Aguardando Master' : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`${testIdPrefix}-scope-company`}
+                    onClick={() => handleScopeChange('company')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer ${
+                      activeScope === 'company'
+                        ? 'border-[#0B1F40] dark:border-[#D4A437] bg-[#F1F5F9] dark:bg-[#162642] text-[#0B1F40] dark:text-[#F5D67B]'
+                        : 'border-[#CBD5E1] dark:border-[#2A3E61] bg-[#F8FAFD] dark:bg-[#0D1A2E] text-[#4B5A73] dark:text-[#B3BFD3] hover:border-[#0B1F40]'
+                    }`}
+                  >
+                    <Building2 className="h-3 w-3 shrink-0" />
+                    <span>Assinatura institucional ({company ? 'empresa' : 'escritório'})</span>
+                  </button>
                 </div>
-              ) : (
-                <span className="text-[11px] font-semibold text-[#B45309] dark:text-[#FBBF24]">
-                  Suba a imagem da assinatura abaixo para estampar no documento:
-                </span>
               )}
 
-              <label
-                htmlFor={quickUploadId}
-                className={`inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] dark:border-[#2A3E61] bg-[#F8FAFD] dark:bg-[#0D1A2E] px-2.5 py-1 text-[11px] font-bold text-[#0B1F40] dark:text-[#F1F3F8] hover:border-[#0B1F40] dark:hover:border-[#D4A437] ${
-                  uploadingQuick ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
-                }`}
-              >
-                <Upload className="h-3 w-3" />
-                <span>
-                  {uploadingQuick
-                    ? 'Enviando...'
-                    : manualSignature
-                      ? 'Trocar imagem'
-                      : 'Subir assinatura agora'}
-                </span>
-                <input
-                  id={quickUploadId}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={handleQuickUpload}
-                  className="sr-only"
-                />
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {manualSignature ? (
+                  <div className="flex items-center gap-3 rounded-lg bg-white px-3 py-2 shadow-[inset_0_0_0_1px_rgba(226,232,240,0.8)]">
+                    <div className="flex flex-col items-center justify-center min-w-[110px]">
+                      <img
+                        data-testid={`${testIdPrefix}-manual-preview-img`}
+                        src={matchedManualSignatureUrl || manualSignature.imageUrl}
+                        alt={`Assinatura manual de ${manualSignature.signerName}`}
+                        className="h-9 max-w-[130px] object-contain mx-auto border-0 shadow-none bg-transparent mix-blend-multiply"
+                      />
+                      <div className="w-full border-t border-[#334155]/50 mt-0.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[10.5px] font-extrabold text-[#0B1F40] truncate">
+                        {manualSignature.signerName}
+                      </div>
+                      <span className="text-[10px] font-bold text-[#0E7A4F] inline-flex items-center gap-1">
+                        <CheckCircle2 className="h-3 w-3 shrink-0" />
+                        {manualSignature.source === 'user'
+                          ? 'Individual do usuário · sem borda'
+                          : 'Institucional · sem borda'}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <span className="text-[11px] font-semibold text-[#B45309] dark:text-[#FBBF24]">
+                    {activeScope === 'user' && !resolution.userAuthorizedForCompany
+                      ? 'Solicite ao Auditor Master a autorização da assinatura individual para esta empresa.'
+                      : activeScope === 'user'
+                        ? 'Suba sua assinatura individual abaixo para estampar no documento:'
+                        : 'Suba a imagem institucional da assinatura abaixo para estampar no documento:'}
+                  </span>
+                )}
+
+                {canQuickUploadCurrentScope && (
+                  <label
+                    htmlFor={quickUploadId}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] dark:border-[#2A3E61] bg-[#F8FAFD] dark:bg-[#0D1A2E] px-2.5 py-1 text-[11px] font-bold text-[#0B1F40] dark:text-[#F1F3F8] hover:border-[#0B1F40] dark:hover:border-[#D4A437] ${
+                      uploadingQuick ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+                    }`}
+                  >
+                    <Upload className="h-3 w-3" />
+                    <span>
+                      {uploadingQuick
+                        ? 'Enviando...'
+                        : manualSignature
+                          ? activeScope === 'user'
+                            ? 'Trocar minha assinatura'
+                            : 'Trocar institucional'
+                          : activeScope === 'user'
+                            ? 'Subir minha assinatura'
+                            : 'Subir assinatura institucional'}
+                    </span>
+                    <input
+                      id={quickUploadId}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleQuickUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
+              </div>
             </div>
           )}
         </div>

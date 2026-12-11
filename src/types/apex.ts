@@ -90,6 +90,7 @@ export interface PortalPermissions {
   fornecedores?: boolean;
   clientes?: boolean;
   radar?: boolean;
+  assinaturaManualUsuarios?: boolean;
 }
 
 export type PixKeyType = 'celular' | 'cpf' | 'cnpj' | 'email' | 'aleatoria';
@@ -1029,6 +1030,9 @@ export interface TeamMember {
   crc?: string;
   accountantDefault?: boolean;
   permissions?: Partial<StaffPermissions>;
+  assinaturaManualUrl?: string;
+  assinaturaManualNome?: string;
+  assinaturaManualAtualizadaEm?: string;
   ultimoAcesso: number;
   criadoEm?: string;
 }
@@ -2876,7 +2880,10 @@ export interface LocalUser {
   mustChangePassword?: boolean;
   firstAccessPending?: boolean;
   firstAccessVerifiedAtIso?: string;
-  firstAccessChannel?: 'email' | 'sms';
+  firstAccessChannel?: 'email' | 'sms' | 'master_assisted';
+  /** HMAC-signed hashed token issued by Auditor Master (NEVER stores plaintext OTP) */
+  firstAccessMasterToken?: string;
+  firstAccessMasterTokenExpiresAt?: number;
   passwordChangedAtIso?: string;
   failedLoginAttempts?: number;
   lockedByFailedAttempts?: boolean;
@@ -2884,6 +2891,9 @@ export interface LocalUser {
   twoFactorEnabled?: boolean;
   twoFactorChannel?: PasswordRecoveryChannel;
   permissions?: Partial<StaffPermissions>;
+  assinaturaManualUrl?: string;
+  assinaturaManualNome?: string;
+  assinaturaManualAtualizadaEm?: string;
   salt: string;
   h: string;
 }

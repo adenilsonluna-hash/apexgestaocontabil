@@ -2,9 +2,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DeliveryAttemptRecord } from '../types/apex';
+import { sendWhatsappTextMessage } from './whatsappQrService.ts';
 
-export type FirstAccessChannel = 'email' | 'sms';
+export type FirstAccessChannel = 'email' | 'sms' | 'master_assisted';
 export type DeliveryStatus = 'sent' | 'provider_unconfigured' | 'failed';
+export type AllowedProviderId =
+  | 'resend'
+  | 'email_webhook'
+  | 'twilio'
+  | 'webhook'
+  | 'whatsapp'
+  | 'email'
+  | 'sms'
+  | 'master_assisted';
+
+const sanitizeSmsProviderName = (raw?: string): 'twilio' | 'webhook' | 'whatsapp' | '' => {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'twilio' || clean === 'webhook' || clean === 'whatsapp') {
+    return clean;
+  }
+  return '';
+};
 
 export const FIRST_ACCESS_OTP_TTL_MS = 10 * 60 * 1000; // 10 min
 export const FIRST_ACCESS_RESEND_COOLDOWN_MS = 60 * 1000; // 60 s
@@ -55,6 +73,9 @@ export const normalizeFirstAccessDestination = (
   channel: FirstAccessChannel,
   raw: string,
 ): string => {
+  if (channel === 'master_assisted') {
+    return 'master_assisted';
+  }
   if (channel === 'email') {
     return String(raw || '').trim().toLowerCase();
   }
@@ -69,6 +90,7 @@ export const isValidFirstAccessDestination = (
   channel: FirstAccessChannel,
   normalized: string,
 ): boolean => {
+  if (channel === 'master_assisted') return true;
   if (channel === 'email') {
     return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalized);
   }
@@ -116,10 +138,11 @@ export const isSafeExternalWebhookUrl = (rawUrl: string): boolean => {
   }
 };
 
-// In-memory stateful guards (cooldowns, attempts, consumed nonces, delivery logs)
+// In-memory stateful guards (cooldowns, attempts, consumed nonces, active master-assisted challenges, delivery logs)
 const resendCooldownMap = new Map<string, number>();
 const challengeAttemptMap = new Map<string, { attempts: number; expiresAt: number }>();
 const consumedChallengeNonces = new Map<string, number>();
+const activeMasterChallengeByUserId = new Map<string, { token: string; expiresAt: number }>();
 const deliveryLogBuffer: DeliveryAttemptRecord[] = [];
 
 const resolveLogFilePath = (): string => {
@@ -177,6 +200,7 @@ export const resetFirstAccessSecurityStoresForTests = (): void => {
   resendCooldownMap.clear();
   challengeAttemptMap.clear();
   consumedChallengeNonces.clear();
+  activeMasterChallengeByUserId.clear();
   deliveryLogBuffer.length = 0;
 };
 
@@ -189,6 +213,9 @@ const pruneExpiredMaps = (nowMs: number) => {
   }
   for (const [k, exp] of consumedChallengeNonces.entries()) {
     if (exp <= nowMs) consumedChallengeNonces.delete(k);
+  }
+  for (const [k, rec] of activeMasterChallengeByUserId.entries()) {
+    if (rec.expiresAt <= nowMs) activeMasterChallengeByUserId.delete(k);
   }
 };
 
@@ -292,6 +319,40 @@ const createVerificationProofToken = (
   return `${encoded}.${sig}`;
 };
 
+export const createMasterAssistedFirstAccessCode = (opts: {
+  userId: string;
+  nowMs?: number;
+  ttlMs?: number;
+}): {
+  code: string;
+  token: string;
+  nonce: string;
+  expiresAt: number;
+} => {
+  const challenge = createFirstAccessChallenge({
+    userId: opts.userId,
+    channel: 'master_assisted',
+    destinationNormalized: 'master_assisted',
+    nowMs: opts.nowMs,
+    ttlMs: opts.ttlMs,
+  });
+  activeMasterChallengeByUserId.set(opts.userId, {
+    token: challenge.token,
+    expiresAt: challenge.expiresAt,
+  });
+  return challenge;
+};
+
+export const resolveActiveMasterChallengeToken = (
+  userId: string,
+  nowMs = Date.now(),
+): string | undefined => {
+  pruneExpiredMaps(nowMs);
+  const rec = activeMasterChallengeByUserId.get(userId);
+  if (!rec || rec.expiresAt < nowMs) return undefined;
+  return rec.token;
+};
+
 export const verifyFirstAccessChallenge = (opts: {
   token: string;
   code: string;
@@ -305,12 +366,21 @@ export const verifyFirstAccessChallenge = (opts: {
   const nowMs = opts.nowMs ?? Date.now();
   pruneExpiredMaps(nowMs);
 
-  const parts = String(opts.token || '').split('.');
+  const effectiveToken =
+    String(opts.token || '').trim() ||
+    (opts.channel === 'master_assisted'
+      ? resolveActiveMasterChallengeToken(opts.userId, nowMs) || ''
+      : '');
+
+  const parts = effectiveToken.split('.');
   if (parts.length !== 2) {
     return {
       ok: false,
       statusCode: 400,
-      error: 'Código de verificação inválido ou expirado. Solicite um novo código.',
+      error:
+        opts.channel === 'master_assisted'
+          ? 'Nenhum código de confirmação do Auditor Master está ativo ou o código expirou. Solicite um novo código ao Auditor Master.'
+          : 'Código de verificação inválido ou expirado. Solicite um novo código.',
     };
   }
 
@@ -413,6 +483,9 @@ export const verifyFirstAccessChallenge = (opts: {
   // Single-use invalidation on success
   consumedChallengeNonces.set(payload.nonce, payload.exp + 60_000);
   challengeAttemptMap.delete(payload.nonce);
+  if (opts.channel === 'master_assisted') {
+    activeMasterChallengeByUserId.delete(opts.userId);
+  }
 
   const verificationProof = createVerificationProofToken(opts.userId, opts.channel, nowMs);
   return {
@@ -440,12 +513,88 @@ export const sendEmailViaConfiguredProvider = async (opts: {
   const fetcher = opts.fetchImpl || fetch;
   const masked = maskEmailAddress(opts.toEmail);
   const resendKey = process.env.RESEND_API_KEY?.trim();
+  const hasValidResendKey = Boolean(resendKey && /^re_[A-Za-z0-9_-]{8,}$/.test(resendKey));
+  const emailWebhookUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
+  const emailApiKey = process.env.EMAIL_API_KEY?.trim();
   const fromEmail =
     process.env.RECOVERY_FROM_EMAIL?.trim() || 'APEX Portal <onboarding@resend.dev>';
 
-  if (!resendKey) {
-    const detail =
-      'Provedor de e-mail não configurado neste ambiente (configure RESEND_API_KEY e RECOVERY_FROM_EMAIL).';
+  if (!hasValidResendKey && emailWebhookUrl) {
+    if (!isSafeExternalWebhookUrl(emailWebhookUrl)) {
+      const detail =
+        'URL configurada em EMAIL_WEBHOOK_URL foi bloqueada por segurança (exige HTTPS público válido).';
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'email_webhook',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'email_webhook', detail, record };
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (emailApiKey) headers.Authorization = `Bearer ${emailApiKey}`;
+      const response = await fetcher(emailWebhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          from: fromEmail,
+          to: opts.toEmail,
+          subject: opts.subject,
+          html: opts.html,
+          text: opts.text,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (response.ok) {
+        const detail = `E-mail enviado com sucesso para ${masked}.`;
+        const record = recordDeliveryAttempt({
+          id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+          emIso: new Date().toISOString(),
+          canal: 'email',
+          destinoMascarado: masked,
+          status: 'sent',
+          provider: 'email_webhook',
+          detalhe: detail,
+        });
+        return { delivered: true, status: 'sent', provider: 'email_webhook', detail, record };
+      }
+      const detail = `Webhook de e-mail recusou o envio (HTTP ${response.status}).`;
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'email_webhook',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'email_webhook', detail, record };
+    } catch {
+      const detail = 'Falha de comunicação com o webhook de e-mail.';
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'email_webhook',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'email_webhook', detail, record };
+    }
+  }
+
+  if (!hasValidResendKey) {
+    const detail = resendKey
+      ? 'A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com "re_"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master.'
+      : 'Provedor de e-mail não configurado neste ambiente (configure RESEND_API_KEY e RECOVERY_FROM_EMAIL ou utilize o código de confirmação do Auditor Master).';
     const record = recordDeliveryAttempt({
       id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
       emIso: new Date().toISOString(),
@@ -528,11 +677,12 @@ export const sendSmsViaConfiguredProvider = async (opts: {
   toPhoneBr: string;
   message: string;
   fetchImpl?: typeof fetch;
+  whatsappSender?: (phone: string, text: string) => Promise<{ ok: boolean; error?: string }>;
 }): Promise<ProviderDeliveryResult> => {
   const fetcher = opts.fetchImpl || fetch;
   const masked = maskPhoneNumber(opts.toPhoneBr);
   const e164 = toBrazilE164(opts.toPhoneBr);
-  const configuredProvider = (process.env.SMS_PROVIDER || '').trim().toLowerCase();
+  const configuredProvider = sanitizeSmsProviderName(process.env.SMS_PROVIDER);
 
   const twilioSid = process.env.TWILIO_ACCOUNT_SID?.trim();
   const twilioToken = process.env.TWILIO_AUTH_TOKEN?.trim();
@@ -540,13 +690,15 @@ export const sendSmsViaConfiguredProvider = async (opts: {
   const webhookUrl = process.env.SMS_WEBHOOK_URL?.trim();
   const smsApiKey = process.env.SMS_API_KEY?.trim();
 
+  const hasValidTwilioSid = Boolean(twilioSid && /^AC[A-Za-z0-9]{6,}$/.test(twilioSid));
   const useTwilio =
-    (configuredProvider === 'twilio' || (!configuredProvider && Boolean(twilioSid))) &&
-    Boolean(twilioSid && twilioToken && twilioFrom);
+    (configuredProvider === 'twilio' || (!configuredProvider && hasValidTwilioSid)) &&
+    Boolean(hasValidTwilioSid && twilioToken && twilioFrom);
 
+  const looksLikeUrl = Boolean(webhookUrl && /^https?:\/\//i.test(webhookUrl));
   const useWebhook =
-    (configuredProvider === 'webhook' || (!configuredProvider && !useTwilio && Boolean(webhookUrl))) &&
-    Boolean(webhookUrl);
+    (configuredProvider === 'webhook' || (!configuredProvider && !useTwilio && looksLikeUrl)) &&
+    looksLikeUrl;
 
   if (useTwilio && twilioSid && twilioToken && twilioFrom) {
     try {
@@ -683,21 +835,44 @@ export const sendSmsViaConfiguredProvider = async (opts: {
     }
   }
 
+  // Try the office's real paired WhatsApp bridge when SMS gateway (Twilio/Webhook) is not configured
+  try {
+    const waSender = opts.whatsappSender || sendWhatsappTextMessage;
+    const digitsOnly = e164.replace(/\D+/g, '');
+    const waRes = await waSender(digitsOnly, opts.message);
+    if (waRes.ok) {
+      const detail = `Código enviado para o celular/WhatsApp cadastrado (${masked}).`;
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'sms',
+        destinoMascarado: masked,
+        status: 'sent',
+        provider: 'whatsapp',
+        detalhe: detail,
+      });
+      return { delivered: true, status: 'sent', provider: 'whatsapp', detail, record };
+    }
+  } catch {
+    // WhatsApp not connected in this runtime — report honest provider_unconfigured below
+  }
+
+  const safeProviderLabel: AllowedProviderId = configuredProvider || 'sms';
   const detail =
-    'Provedor de SMS não configurado neste ambiente (configure TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER ou SMS_WEBHOOK_URL).';
+    'Provedor de SMS/WhatsApp não configurado ou desconectado neste ambiente (configure Twilio/Webhook, conecte o WhatsApp do escritório ou utilize o código de confirmação do Auditor Master).';
   const record = recordDeliveryAttempt({
     id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
     emIso: new Date().toISOString(),
     canal: 'sms',
     destinoMascarado: masked,
     status: 'provider_unconfigured',
-    provider: configuredProvider || 'sms',
+    provider: safeProviderLabel,
     detalhe: detail,
   });
   return {
     delivered: false,
     status: 'provider_unconfigured',
-    provider: configuredProvider || 'sms',
+    provider: safeProviderLabel,
     detail,
     record,
   };

@@ -19,6 +19,7 @@ import {
   Mail,
   MessageSquare,
   Newspaper,
+  PenTool,
   Phone,
   ReceiptText,
   Search,
@@ -63,6 +64,9 @@ import { BrandCustomizationModal } from './BrandCustomizationModal';
 import { BrandLogo } from './BrandLogo';
 import { CashFlowLineChart } from './CashFlowLineChart';
 import { ClientRadarHub } from './ClientRadarHub';
+import { OwnManualSignatureModal } from './OwnManualSignatureModal';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { isUserManualSignatureAuthorizedForCompany } from '../utils/userManualSignature';
 import { ClientFinancialHubDashboard } from './ClientFinancialHubDashboard';
 import { ClientFinancialPortalWorkspace } from './ClientFinancialPortalWorkspace';
 import { ClientPlansAndContractsPanel } from './ClientPlansAndContractsPanel';
@@ -173,7 +177,9 @@ export function PortalPreview({
   const [pendencyFilter, setPendencyFilter] = useState<'todas' | 'atraso' | 'prazo'>('todas');
   const [uploadDocType, setUploadDocType] = useState(snapshot.docTypes[0]?.id || 'outros');
   const [dragging, setDragging] = useState(false);
+  const { currentUser: signingUser, isInternalOfficeUser } = useSigningUser();
   const [brandModalOpen, setBrandModalOpen] = useState(false);
+  const [ownSignatureModalOpen, setOwnSignatureModalOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const centralHubRef = useRef<HTMLElement>(null);
 
@@ -464,6 +470,35 @@ export function PortalPreview({
                 {sit.label}
               </span>
             </div>
+            {signingUser && (
+              <button
+                type="button"
+                data-testid="portal-own-signature-btn"
+                onClick={() => setOwnSignatureModalOpen(true)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold transition cursor-pointer whitespace-nowrap shadow-xs ${
+                  isUserManualSignatureAuthorizedForCompany({
+                    company: safeClient,
+                    isInternalOfficeUser,
+                  })
+                    ? signingUser.assinaturaManualUrl
+                      ? 'border-[#86EFAC] dark:border-[#34D399]/45 bg-[#ECFDF5] dark:bg-[#0E7A54]/30 text-[#065F46] dark:text-[#86EFAC]'
+                      : 'border-[#CBD5E1] dark:border-white/18 bg-white/90 dark:bg-white/10 text-[#0F172A] dark:text-white hover:border-[#0D9488]'
+                    : 'border-[#CBD5E1] dark:border-white/18 bg-slate-50 dark:bg-white/5 text-[#64748B] dark:text-slate-400'
+                }`}
+              >
+                <PenTool className="h-3.5 w-3.5" />
+                <span>
+                  {isUserManualSignatureAuthorizedForCompany({
+                    company: safeClient,
+                    isInternalOfficeUser,
+                  })
+                    ? signingUser.assinaturaManualUrl
+                      ? 'Minha assinatura'
+                      : 'Assinatura manual'
+                    : 'Assinatura (Master)'}
+                </span>
+              </button>
+            )}
             {!isPreviewOnly && onUpdateState && (
               <button
                 type="button"
@@ -2382,6 +2417,12 @@ export function PortalPreview({
           onNotify={onNotify}
         />
       )}
+      <OwnManualSignatureModal
+        open={ownSignatureModalOpen}
+        company={safeClient}
+        onClose={() => setOwnSignatureModalOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

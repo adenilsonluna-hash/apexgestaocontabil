@@ -236,6 +236,15 @@ import { ensureSelfOfficeClientInState, SELF_OFFICE_CLIENT_ID } from './utils/se
 import { applyFinancialIntegrationToState } from './utils/receivablesSync';
 import { isolatePortalAppState, scopeAppStateToClient } from './utils/companyScope';
 import {
+  SigningUserProvider,
+  type SigningUserContextValue,
+} from './contexts/SigningUserContext';
+import {
+  applyOwnManualSignatureUpdate,
+  buildUserManualSignatureAuditMessage,
+  type SigningUserProfile,
+} from './utils/userManualSignature';
+import {
   canUserAccessMainView,
   getFirstAllowedMainView,
   resolveAuditCompany,
@@ -1811,7 +1820,7 @@ export default function App() {
     newPasswordHash: { salt: string; h: string },
     context: {
       source: 'recovery_channel' | 'forced_change' | 'first_access_onboarding';
-      channel?: 'email' | 'phone' | 'sms';
+      channel?: 'email' | 'phone' | 'sms' | 'master_assisted';
       verifiedAtIso?: string;
     },
   ) => {
@@ -1827,11 +1836,18 @@ export default function App() {
           h: newPasswordHash.h,
           mustChangePassword: false,
           firstAccessPending: false,
+          firstAccessMasterToken: undefined,
+          firstAccessMasterTokenExpiresAt: undefined,
           passwordChangedAtIso: nowIso,
           ...(context.source === 'first_access_onboarding'
             ? {
                 firstAccessVerifiedAtIso: context.verifiedAtIso || nowIso,
-                firstAccessChannel: context.channel === 'sms' ? 'sms' : 'email',
+                firstAccessChannel:
+                  context.channel === 'sms'
+                    ? 'sms'
+                    : context.channel === 'master_assisted'
+                      ? 'master_assisted'
+                      : 'email',
               }
             : {}),
         };
@@ -2385,13 +2401,110 @@ export default function App() {
   const effectiveSelectedAreaClientId = isCompanyRestricted
     ? userCompanyBinding.empresaId
     : selectedAreaClientId;
+  const isRealMaster = isOriginalMaster && !simulatedSessionRole && effectiveRole === 'auditor';
   const effectiveViewState = isCompanyRestricted
-    ? scopeAppStateToClient(state, userCompanyBinding.empresaId)
+    ? scopeAppStateToClient(state, userCompanyBinding.empresaId, {
+        viewerUserId: currentUser.id,
+        canManageAllUsers: isRealMaster,
+      })
     : state;
   const effectiveScopedState = isCompanyRestricted ? effectiveViewState : scopedState;
   const boundClientObj = isCompanyRestricted
     ? state.c.find((c) => c.id === userCompanyBinding.empresaId) || null
     : null;
+
+  const activeSigningUserProfile: SigningUserProfile = {
+    id: matchedTeamMember?.id || currentUser.id,
+    nome: matchedTeamMember?.nome || currentUser.nome,
+    user: matchedTeamMember?.user || currentUser.user,
+    documento: matchedTeamMember?.documento || currentUser.documento,
+    cargo: matchedTeamMember?.cargo || ROLE_SHORT_LABELS[effectiveRole],
+    papel: effectiveRole,
+    empresaId: matchedTeamMember?.empresaId || currentUser.empresaId,
+    assinaturaManualUrl:
+      matchedTeamMember?.assinaturaManualUrl || currentUser.assinaturaManualUrl,
+    assinaturaManualNome:
+      matchedTeamMember?.assinaturaManualNome || currentUser.assinaturaManualNome,
+    assinaturaManualAtualizadaEm:
+      matchedTeamMember?.assinaturaManualAtualizadaEm || currentUser.assinaturaManualAtualizadaEm,
+  };
+
+  const handleSaveOwnManualSignature: NonNullable<
+    SigningUserContextValue['onSaveOwnManualSignature']
+  > = ({ imageUrl, signerName, company }) => {
+    const targetCompany =
+      company ||
+      (userCompanyBinding.empresaId
+        ? state.c.find((c) => c.id === userCompanyBinding.empresaId) || null
+        : null);
+    const res = applyOwnManualSignatureUpdate({
+      actorUserId: activeSigningUserProfile.id,
+      actorRole: effectiveRole,
+      isOriginalMaster,
+      simulatedRole: simulatedSessionRole,
+      isActorInternalOffice: !isCompanyRestricted,
+      company: targetCompany,
+      team: state.team,
+      authUsers,
+      imageUrl,
+      signerName,
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    setAuthUsers(res.nextAuthUsers);
+    saveAuthUsers(res.nextAuthUsers);
+    setCurrentUser((prev) => {
+      if (!prev) return prev;
+      const updatedAuth = res.nextAuthUsers.find((u) => u.id === prev.id);
+      return updatedAuth
+        ? {
+            ...prev,
+            assinaturaManualUrl: updatedAuth.assinaturaManualUrl,
+            assinaturaManualNome: updatedAuth.assinaturaManualNome,
+            assinaturaManualAtualizadaEm: updatedAuth.assinaturaManualAtualizadaEm,
+          }
+        : prev;
+    });
+    updateState(
+      (prev) => ({
+        ...prev,
+        team: res.nextTeam,
+      }),
+      res.auditMessage,
+      targetCompany
+        ? { empresaId: targetCompany.id, empresaNome: targetCompany.nome }
+        : undefined,
+    );
+    return { ok: true };
+  };
+
+  const handleRecordDocumentSigningAudit: NonNullable<
+    SigningUserContextValue['onRecordDocumentSigningAudit']
+  > = ({ documentLabel, signatureSource, signerName, companyId, companyName }) => {
+    const msg = buildUserManualSignatureAuditMessage({
+      action: 'document_signed',
+      targetUserName: signerName || activeSigningUserProfile.nome,
+      targetUserLogin:
+        signatureSource === 'user' ? activeSigningUserProfile.user : undefined,
+      companyName,
+      documentLabel,
+      signatureSource,
+    });
+    updateState(
+      (prev) => prev,
+      msg,
+      companyId || companyName ? { empresaId: companyId, empresaNome: companyName } : undefined,
+    );
+  };
+
+  const signingUserContextValue: SigningUserContextValue = {
+    currentUser: activeSigningUserProfile,
+    isInternalOfficeUser: !isCompanyRestricted,
+    isRealMaster,
+    onSaveOwnManualSignature: handleSaveOwnManualSignature,
+    onRecordDocumentSigningAudit: handleRecordDocumentSigningAudit,
+  };
 
   const allowedModules = resolveUserAllowedModules(
     currentUser.user === 'demo' ? null : matchedTeamMember || currentUser,
@@ -2433,7 +2546,15 @@ export default function App() {
     : null;
 
   if (simulatedClient) {
+    const simulatedPortalSigningCtx: SigningUserContextValue = {
+      currentUser: activeSigningUserProfile,
+      isInternalOfficeUser: false,
+      isRealMaster: false,
+      onSaveOwnManualSignature: handleSaveOwnManualSignature,
+      onRecordDocumentSigningAudit: handleRecordDocumentSigningAudit,
+    };
     return (
+      <SigningUserProvider value={simulatedPortalSigningCtx}>
       <div className="min-h-screen text-slate-900 dark:text-slate-100">
         <div className="h-[2.5px] w-full apex-header-accent" aria-hidden="true" />
         <header className="apex-topbar-navy border-b border-slate-200/90 dark:border-slate-800 px-4 sm:px-6 py-3 text-slate-900 dark:text-slate-100">
@@ -2484,7 +2605,10 @@ export default function App() {
           <Suspense fallback={<LazyModuleFallback />}>
             <PortalPreview
               client={simulatedClient}
-              state={isolatePortalAppState(state, simulatedClient.id)}
+              state={isolatePortalAppState(state, simulatedClient.id, {
+                viewerUserId: currentUser.id,
+                canManageAllUsers: false,
+              })}
               actorName={activeActorLabel}
               onPreviewFile={setPreviewTarget}
               onUploadFiles={handlePortalClientUpload}
@@ -2497,7 +2621,10 @@ export default function App() {
 
         <FilePreviewModal
           target={previewTarget}
-          state={isolatePortalAppState(state, simulatedClient.id)}
+          state={isolatePortalAppState(state, simulatedClient.id, {
+            viewerUserId: currentUser.id,
+            canManageAllUsers: false,
+          })}
           onClose={() => setPreviewTarget(null)}
           onNotify={notify}
         />
@@ -2513,6 +2640,7 @@ export default function App() {
           </div>
         )}
       </div>
+      </SigningUserProvider>
     );
   }
 
@@ -3080,6 +3208,7 @@ export default function App() {
   );
 
   return (
+    <SigningUserProvider value={signingUserContextValue}>
     <div className="min-h-screen text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-[256px] md:flex-col md:shrink-0 border-r border-slate-200 dark:border-slate-800 apex-sidebar-gradient text-slate-800 dark:text-slate-100 p-3.5 justify-between">
@@ -4352,5 +4481,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </SigningUserProvider>
   );
 }

@@ -278,6 +278,9 @@ export interface UnifiedUserDraft {
   accountantDefault: boolean;
   twoFactorEnabled?: boolean;
   twoFactorChannel?: PasswordRecoveryChannel;
+  assinaturaManualUrl?: string;
+  assinaturaManualNome?: string;
+  assinaturaManualAtualizadaEm?: string;
   permissions: StaffPermissions;
 }
 
@@ -364,6 +367,26 @@ export const validateAndBuildUnifiedUser = (
     ? normalizeAllowedModules(draft.allowedModules, draft.papel, isCompanyRestricted)
     : existing?.allowedModules;
 
+  const resolvedSignatureUrl =
+    draft.assinaturaManualUrl !== undefined
+      ? draft.assinaturaManualUrl.trim() || undefined
+      : existing?.assinaturaManualUrl;
+  const resolvedSignatureName = resolvedSignatureUrl
+    ? (
+        draft.assinaturaManualNome !== undefined
+          ? draft.assinaturaManualNome.trim()
+          : existing?.assinaturaManualNome || ''
+      ) || nome
+    : undefined;
+  const signatureChanged =
+    (resolvedSignatureUrl || '') !== (existing?.assinaturaManualUrl || '') ||
+    (resolvedSignatureName || '') !== (existing?.assinaturaManualNome || '');
+  const resolvedSignatureUpdatedAt = resolvedSignatureUrl
+    ? signatureChanged
+      ? draft.assinaturaManualAtualizadaEm || new Date().toISOString()
+      : existing?.assinaturaManualAtualizadaEm || draft.assinaturaManualAtualizadaEm || new Date().toISOString()
+    : undefined;
+
   const member: TeamMember = {
     id: existing?.id || draft.id || uid(),
     codigo: assignedCode,
@@ -389,6 +412,9 @@ export const validateAndBuildUnifiedUser = (
     lockedByFailedAttempts: existing?.lockedByFailedAttempts,
     lockedAt: existing?.lockedAt,
     permissions: resolvedPerms,
+    assinaturaManualUrl: resolvedSignatureUrl,
+    assinaturaManualNome: resolvedSignatureName,
+    assinaturaManualAtualizadaEm: resolvedSignatureUpdatedAt,
     ultimoAcesso: existing?.ultimoAcesso || Date.now(),
     criadoEm: existing?.criadoEm || todayIso(),
   };
@@ -636,6 +662,9 @@ export const mergeMemberIntoAuthUsers = (
                 : u.lockedByFailedAttempts,
             lockedAt: member.lockedAt !== undefined ? member.lockedAt : u.lockedAt,
             permissions: member.permissions,
+            assinaturaManualUrl: member.assinaturaManualUrl,
+            assinaturaManualNome: member.assinaturaManualNome,
+            assinaturaManualAtualizadaEm: member.assinaturaManualAtualizadaEm,
             ...(passwordCredentials
               ? {
                   salt: passwordCredentials.salt,
@@ -694,6 +723,9 @@ export const mergeMemberIntoAuthUsers = (
       firstAccessChannel: passwordCredentials.firstAccessChannel,
       passwordChangedAtIso: passwordCredentials.passwordChangedAtIso,
       permissions: member.permissions,
+      assinaturaManualUrl: member.assinaturaManualUrl,
+      assinaturaManualNome: member.assinaturaManualNome,
+      assinaturaManualAtualizadaEm: member.assinaturaManualAtualizadaEm,
       salt: passwordCredentials.salt,
       h: passwordCredentials.h,
     },

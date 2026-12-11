@@ -9,17 +9,19 @@ import {
   ExternalLink,
   FileSearch,
   History,
+  KeyRound,
   Link2,
   Mail,
   MessageSquareMore,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Square,
   UserCheck,
   XCircle,
 } from 'lucide-react';
-import { Client, PortalRequest, SystemModuleKey, UserRole } from '../types/apex';
+import { Client, LocalUser, PortalRequest, SystemModuleKey, UserRole } from '../types/apex';
 import {
   CanonicalPortalRequestStatus,
   EXTERNAL_USER_ALLOWED_ROLES,
@@ -39,6 +41,7 @@ import {
 interface ExternalUserApprovalsPanelProps {
   requests: PortalRequest[];
   clients: Client[];
+  authUsers?: LocalUser[];
   isRealMaster: boolean;
   onStartAnalysis: (request: PortalRequest) => void;
   onRequestComplementation: (request: PortalRequest, detalhes: string) => boolean;
@@ -50,6 +53,9 @@ interface ExternalUserApprovalsPanelProps {
     observacaoMaster?: string;
   }) => Promise<boolean> | boolean;
   onRejectExternalUser: (request: PortalRequest, justificativa: string) => boolean;
+  onIssueMasterFirstAccessCode?: (
+    request: PortalRequest,
+  ) => Promise<{ ok: true; code: string; expiresAt: number } | { ok: false; error: string }>;
   onOpenPublicRegistrationLink?: () => void;
   onNotify: (msg: string, isOk?: boolean) => void;
 }
@@ -71,11 +77,13 @@ const STATUS_FILTER_OPTIONS: Array<{
 export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProps> = ({
   requests,
   clients,
+  authUsers = [],
   isRealMaster,
   onStartAnalysis,
   onRequestComplementation,
   onApproveExternalUser,
   onRejectExternalUser,
+  onIssueMasterFirstAccessCode,
   onOpenPublicRegistrationLink,
   onNotify,
 }) => {
@@ -106,6 +114,10 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
   const [rejectReason, setRejectReason] = useState('');
   const [processing, setProcessing] = useState(false);
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [issuedMasterCodes, setIssuedMasterCodes] = useState<
+    Record<string, { code: string; expiresAt: number }>
+  >({});
+  const [issuingMasterCodeId, setIssuingMasterCodeId] = useState<string | null>(null);
 
   const publicRegUrl = useMemo(() => {
     const base = typeof window !== 'undefined' ? window.location.origin : '';
@@ -594,6 +606,50 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                           <span>Indeferir</span>
                         </button>
                       )}
+                      {normStatus === 'aprovado' &&
+                        isRealMaster &&
+                        onIssueMasterFirstAccessCode && (() => {
+                          const linkedAuth = authUsers.find(
+                            (u) =>
+                              (req.approvedUserId && u.id === req.approvedUserId) ||
+                              (req.loginDesejado &&
+                                u.user.trim().toLowerCase() ===
+                                  req.loginDesejado.trim().toLowerCase()),
+                          );
+                          const needsFirstAccess = Boolean(
+                            linkedAuth?.firstAccessPending || linkedAuth?.mustChangePassword,
+                          );
+                          if (!needsFirstAccess) return null;
+                          return (
+                            <button
+                              type="button"
+                              disabled={issuingMasterCodeId === req.id}
+                              data-testid={`btn-issue-master-first-access-${req.id}`}
+                              onClick={async () => {
+                                setIssuingMasterCodeId(req.id);
+                                try {
+                                  const res = await onIssueMasterFirstAccessCode(req);
+                                  if (res.ok) {
+                                    setIssuedMasterCodes((prev) => ({
+                                      ...prev,
+                                      [req.id]: { code: res.code, expiresAt: res.expiresAt },
+                                    }));
+                                  }
+                                } finally {
+                                  setIssuingMasterCodeId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4A437]/60 bg-[#FFF9EB] dark:bg-[#C89B3C]/15 text-[#7A560B] dark:text-[#F1CF7A] hover:bg-[#FEF1D0] px-2.5 py-1.5 text-xs font-extrabold transition cursor-pointer disabled:opacity-60"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                              <span>
+                                {issuingMasterCodeId === req.id
+                                  ? 'Gerando...'
+                                  : 'Gerar código de 1º acesso'}
+                              </span>
+                            </button>
+                          );
+                        })()}
                       {historyItems.length > 0 && (
                         <button
                           type="button"
@@ -609,6 +665,74 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                       )}
                     </div>
                   </div>
+
+                  {/* Temporary Auditor Master single-use 1st-access verification code card (in-memory only, never persisted) */}
+                  {issuedMasterCodes[req.id] && (
+                    <div
+                      data-testid={`master-issued-code-card-${req.id}`}
+                      className="rounded-xl border border-emerald-300 dark:border-emerald-600/50 bg-emerald-50/80 dark:bg-emerald-950/30 p-3.5 space-y-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-extrabold text-emerald-950 dark:text-emerald-200 flex items-center gap-1.5">
+                          <KeyRound className="h-4 w-4 text-emerald-700 dark:text-emerald-300" />
+                          <span>Código de confirmação de 1º acesso (uso único · válido por 10 min)</span>
+                        </div>
+                        <span
+                          data-testid={`master-issued-code-value-${req.id}`}
+                          className="font-mono text-lg font-black tracking-[0.3em] text-[#0B1F3A] dark:text-white bg-white dark:bg-[#0D1A2E] border border-emerald-300 dark:border-emerald-700 rounded-lg px-3 py-1"
+                        >
+                          {issuedMasterCodes[req.id].code}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-emerald-900 dark:text-emerald-200/90">
+                        Envie este código diretamente ao usuário <strong>{req.nome}</strong> para que ele
+                        confirme a identidade na tela de primeiro acesso e crie sua nova senha pessoal.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(issuedMasterCodes[req.id].code);
+                              onNotify('Código copiado para a área de transferência.', true);
+                            } catch {
+                              onNotify('Copie o código exibido acima manualmente.');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-[#132E54] cursor-pointer"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copiar código</span>
+                        </button>
+                        {req.tel && req.tel.replace(/\D/g, '').length >= 10 && (
+                          <a
+                            href={`https://wa.me/55${req.tel.replace(/\D/g, '').replace(/^55/, '')}?text=${encodeURIComponent(
+                              `Olá ${req.nome}, seu acesso ao Portal do Cliente APEX (${req.empresa}) foi aprovado! Seu código de confirmação de 1º acesso (uso único, válido por 10 min) é: ${issuedMasterCodes[req.id].code}`,
+                            )}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 text-white px-2.5 py-1.5 text-[11px] font-bold hover:bg-emerald-700"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>Enviar via WhatsApp</span>
+                          </a>
+                        )}
+                        {req.email && (
+                          <a
+                            href={`mailto:${encodeURIComponent(req.email)}?subject=${encodeURIComponent(
+                              'APEX Portal do Cliente — Código de confirmação de 1º acesso',
+                            )}&body=${encodeURIComponent(
+                              `Olá ${req.nome},\n\nSeu cadastro no Portal do Cliente APEX (${req.empresa}) foi aprovado.\nSeu código de confirmação de 1º acesso (uso único, válido por 10 minutos) é: ${issuedMasterCodes[req.id].code}\n\nNa tela de primeiro acesso, selecione "Já recebi o código do Auditor Master", informe este código e crie sua nova senha pessoal.`,
+                            )}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0D1A2E] text-slate-800 dark:text-slate-200 px-2.5 py-1.5 text-[11px] font-bold hover:bg-slate-50"
+                          >
+                            <Mail className="h-3.5 w-3.5" />
+                            <span>Abrir e-mail</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Audit history timeline */}
                   {isHistoryExpanded && historyItems.length > 0 && (

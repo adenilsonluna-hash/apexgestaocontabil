@@ -80,8 +80,9 @@ import { storeUploadedBlob, triggerDownload } from '../utils/storage';
 import {
   applyDocumentFinalizationSignatures,
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import { AddressFields } from './AddressFields';
 import {
   DocumentFinalizeSignModal,
@@ -195,6 +196,11 @@ export function QuotesWorkspace({
   onNotify,
 }: QuotesWorkspaceProps) {
   const today = todayIso();
+  const {
+    currentUser: signingUser,
+    isInternalOfficeUser,
+    onRecordDocumentSigningAudit,
+  } = useSigningUser();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | QuoteStatus>('');
   const [pdfVariant, setPdfVariant] = useState<CommercialDocumentModelId>(() =>
@@ -749,7 +755,13 @@ export function QuotesWorkspace({
       );
       let blob = rawBlob;
       if (signingSelection.useManualSignature || signingSelection.useDigitalCertificate) {
-        const resolvedManual = resolveCompanyManualSignature(issuerClient, state.config.prest);
+        const resolvedManual = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: issuerClient,
+          provider: state.config.prest,
+          isInternalOfficeUser,
+          preferredScope: signingSelection.manualSignatureScope,
+        }).active;
         const selectedCert =
           hostedCerts.find((c) => c.id === signingSelection.certificateId) ||
           hostedCerts[0] ||
@@ -765,14 +777,24 @@ export function QuotesWorkspace({
           certificateId: signingSelection.certificateId || selectedCert?.id,
           selectedCertificate: selectedCert,
           signerName:
+            resolvedManual?.signerName ||
             issuerClient?.assinaturaManualNome ||
             issuerClient?.nome ||
             state.config.prest.contador ||
             state.config.prest.nome,
-          signerDoc: issuerClient?.doc || state.config.prest.cpf,
+          signerDoc: resolvedManual?.signerDoc || issuerClient?.doc || state.config.prest.cpf,
           location: state.config.prest.cidade || 'Brasil',
         });
         blob = signed.blob;
+        if (signed.signedManually && resolvedManual) {
+          onRecordDocumentSigningAudit?.({
+            documentLabel: `Orçamento ${quote.numero}`,
+            signatureSource: resolvedManual.source,
+            signerName: resolvedManual.signerName,
+            companyId: issuerClient?.id || targetClient.id,
+            companyName: issuerClient?.nome || targetClient.nome,
+          });
+        }
       }
       const aid = `quote_${quote.id}_${Date.now()}`;
       const stored = await storeUploadedBlob(aid, blob);
@@ -1087,7 +1109,13 @@ export function QuotesWorkspace({
       const signSummary: string[] = [];
 
       if (selection.useManualSignature || selection.useDigitalCertificate) {
-        const resolvedManual = resolveCompanyManualSignature(issuerClient, state.config.prest);
+        const resolvedManual = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: issuerClient,
+          provider: state.config.prest,
+          isInternalOfficeUser,
+          preferredScope: selection.manualSignatureScope,
+        }).active;
         const selectedCert =
           hostedCerts.find((c) => c.id === selection.certificateId) || hostedCerts[0] || null;
         const signed = await applyDocumentFinalizationSignatures({
@@ -1101,16 +1129,30 @@ export function QuotesWorkspace({
           certificateId: selection.certificateId || selectedCert?.id,
           selectedCertificate: selectedCert,
           signerName:
+            resolvedManual?.signerName ||
             issuerClient?.assinaturaManualNome ||
             issuerClient?.nome ||
             state.config.prest.contador ||
             state.config.prest.nome,
-          signerDoc: issuerClient?.doc || state.config.prest.cpf,
+          signerDoc: resolvedManual?.signerDoc || issuerClient?.doc || state.config.prest.cpf,
           location: state.config.prest.cidade || 'Brasil',
         });
         finalBlob = signed.blob;
         finalFilename = signed.filename;
-        if (signed.signedManually) signSummary.push('assinatura manual');
+        if (signed.signedManually && resolvedManual) {
+          signSummary.push(
+            resolvedManual.source === 'user'
+              ? `assinatura manual individual (${resolvedManual.signerName})`
+              : 'assinatura manual',
+          );
+          onRecordDocumentSigningAudit?.({
+            documentLabel: `Orçamento ${quote.numero}`,
+            signatureSource: resolvedManual.source,
+            signerName: resolvedManual.signerName,
+            companyId: issuerClient?.id,
+            companyName: issuerClient?.nome || state.config.prest.nome,
+          });
+        }
         if (signed.signedDigitally) signSummary.push('certificado digital');
         if (signed.digitalWarning) {
           onNotify(signed.digitalWarning, true);
@@ -1198,7 +1240,12 @@ export function QuotesWorkspace({
       </div>
 
       {(() => {
-        const activeManualSig = resolveCompanyManualSignature(issuerClient, state.config.prest);
+        const activeManualSig = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: issuerClient,
+          provider: state.config.prest,
+          isInternalOfficeUser,
+        }).active;
         const docAccountant = issuerClient ? undefined : resolveDocumentAccountant(state);
         const previewQuote = filteredQuotes[0] || scopedQuotes[0];
         const previewBrand = issuerClient?.nome || state.config.prest.nome;

@@ -85,8 +85,9 @@ import {
 import {
   applyDocumentFinalizationSignatures,
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import { persistA3PlacementInState } from '../utils/a3PlacementCoords';
 import { buildPdfPreviewTarget } from '../utils/confirmDelete';
 import { DocumentSigningOptionsPanel } from './DocumentSigningOptionsPanel';
@@ -164,6 +165,11 @@ export function ContractGenerator({
   onSyncFileToClientDrive,
 }: ContractGeneratorProps) {
   const today = todayIso();
+  const {
+    currentUser: signingUser,
+    isInternalOfficeUser,
+    onRecordDocumentSigningAudit,
+  } = useSigningUser();
   const initialClient = state.c[0];
   const initialAccountant = resolveDocumentAccountant(state);
 
@@ -706,7 +712,13 @@ export function ContractGenerator({
     if (!signingSelection.useManualSignature && !signingSelection.useDigitalCertificate) {
       return { blob, filename, summary: [] as string[] };
     }
-    const resolvedManual = resolveCompanyManualSignature(selectedClient, state.config.prest);
+    const resolvedManual = resolveDocumentManualSignature({
+      currentUser: signingUser,
+      company: selectedClient,
+      provider: state.config.prest,
+      isInternalOfficeUser,
+      preferredScope: signingSelection.manualSignatureScope,
+    }).active;
     const selectedCert =
       hostedCerts.find((c) => c.id === signingSelection.certificateId) || hostedCerts[0] || null;
     const signed = await applyDocumentFinalizationSignatures({
@@ -719,16 +731,30 @@ export function ContractGenerator({
       certificateId: signingSelection.certificateId || selectedCert?.id,
       selectedCertificate: selectedCert,
       signerName:
+        resolvedManual?.signerName ||
         selectedClient?.assinaturaManualNome ||
         selectedClient?.nome ||
         resolvedAccountant?.nome ||
         state.config.prest.contador ||
         state.config.prest.nome,
-      signerDoc: selectedClient?.doc || state.config.prest.cpf,
+      signerDoc: resolvedManual?.signerDoc || selectedClient?.doc || state.config.prest.cpf,
       location: state.config.prest.cidade || 'Brasil',
     });
     const summary: string[] = [];
-    if (signed.signedManually) summary.push('assinatura manual');
+    if (signed.signedManually && resolvedManual) {
+      summary.push(
+        resolvedManual.source === 'user'
+          ? `assinatura manual individual (${resolvedManual.signerName})`
+          : 'assinatura manual',
+      );
+      onRecordDocumentSigningAudit?.({
+        documentLabel: `Contrato "${builtDoc.legalTitle}"`,
+        signatureSource: resolvedManual.source,
+        signerName: resolvedManual.signerName,
+        companyId: selectedClient?.id,
+        companyName: selectedClient?.nome || formData.razaoSocial || state.config.prest.nome,
+      });
+    }
     if (signed.signedDigitally) summary.push('certificado digital');
     if (signed.digitalWarning) {
       onNotify(signed.digitalWarning, true);

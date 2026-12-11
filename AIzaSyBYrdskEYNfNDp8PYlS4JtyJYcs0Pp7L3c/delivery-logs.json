@@ -1,5 +1,77 @@
 [
   {
+    "id": "dlv-9d4feb563a5c",
+    "emIso": "2026-12-11T13:53:13.958Z",
+    "canal": "email",
+    "destinoMascarado": "ju************@alfa.com.br",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master."
+  },
+  {
+    "id": "dlv-2c98a91a4a4f",
+    "emIso": "2026-12-11T13:53:13.126Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "failed",
+    "provider": "webhook",
+    "detalhe": "URL configurada em SMS_WEBHOOK_URL foi bloqueada por segurança (exige HTTPS público válido)."
+  },
+  {
+    "id": "dlv-ac8aa788ccd1",
+    "emIso": "2026-12-11T13:53:05.591Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "failed",
+    "provider": "webhook",
+    "detalhe": "URL configurada em SMS_WEBHOOK_URL foi bloqueada por segurança (exige HTTPS público válido)."
+  },
+  {
+    "id": "dlv-f4f7c2731234",
+    "emIso": "2026-12-11T13:53:05.589Z",
+    "canal": "email",
+    "destinoMascarado": "ju************@alfa.com.br",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master."
+  },
+  {
+    "id": "dlv-e1781e2965f7",
+    "emIso": "2026-12-11T13:52:02.380Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "failed",
+    "provider": "twilio",
+    "detalhe": "Provedor de SMS (Twilio) recusou o envio (HTTP 401)."
+  },
+  {
+    "id": "dlv-07ddab1eeff9",
+    "emIso": "2026-12-11T13:52:02.146Z",
+    "canal": "email",
+    "destinoMascarado": "te***@empresa.com.br",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master."
+  },
+  {
+    "id": "dlv-351261b5e877",
+    "emIso": "2026-12-11T13:46:23.142Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "provider_unconfigured",
+    "provider": "aizasybyrdskeynfndp8pyls4jtyjycs0pp7l3c",
+    "detalhe": "Provedor de SMS não configurado neste ambiente (configure TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER ou SMS_WEBHOOK_URL)."
+  },
+  {
+    "id": "dlv-9c7d5dc0f73d",
+    "emIso": "2026-12-11T13:45:52.414Z",
+    "canal": "email",
+    "destinoMascarado": "te***@empresa.com.br",
+    "status": "failed",
+    "provider": "resend",
+    "detalhe": "Provedor de e-mail recusou o envio (HTTP 401)."
+  },
+  {
     "id": "dlv-314385abcab7",
     "emIso": "2026-12-11T12:51:55.091Z",
     "canal": "sms",

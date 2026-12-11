@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   Link2,
   Newspaper,
+  PenTool,
   Pencil,
   Plus,
   ReceiptText,
@@ -104,6 +105,12 @@ import { ReceiptsHubWorkspace } from '../components/ReceiptsHubWorkspace';
 import { KpiCard, StatusLabel } from '../components/StatusBadge';
 import { TutorialAccessManagerPanel } from '../components/TutorialAccessManagerPanel';
 import { resolveVisibleClientTutorials } from '../utils/tutorialCatalog';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { OwnManualSignatureModal } from '../components/OwnManualSignatureModal';
+import {
+  buildUserManualSignatureAuditMessage,
+  isUserManualSignatureAuthorizedForCompany,
+} from '../utils/userManualSignature';
 
 interface ClientAreaViewProps {
   state: AppState;
@@ -189,7 +196,9 @@ export function ClientAreaView({
     cat: 'doc' | 'guia';
     editing?: DocumentType;
   }>({ open: false, cat: 'doc' });
+  const { currentUser: signingUser, isInternalOfficeUser, isRealMaster } = useSigningUser();
   const [brandModalOpen, setBrandModalOpen] = useState(false);
+  const [ownSignatureModalOpen, setOwnSignatureModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ label: string; onConfirm: () => void } | null>(null);
 
   // Document form fields
@@ -817,9 +826,16 @@ export function ClientAreaView({
       | 'contasReceber'
       | 'clientes'
       | 'fornecedores'
-      | 'radar',
+      | 'radar'
+      | 'assinaturaManualUsuarios',
     checked: boolean,
   ) => {
+    if (key === 'assinaturaManualUsuarios' && !isRealMaster) {
+      onNotify(
+        'Somente o Auditor Master pode autorizar ou revogar o uso da assinatura manual individual para a empresa e seus usuários.',
+      );
+      return;
+    }
     const labelMap: Record<typeof key, string> = {
       emitRec: 'emissão de recibos',
       emitOrc: 'emissão de orçamentos',
@@ -829,8 +845,16 @@ export function ClientAreaView({
       clientes: 'Clientes da empresa',
       fornecedores: 'Fornecedores',
       radar: 'RADAR (notícias selecionadas)',
+      assinaturaManualUsuarios: 'assinatura manual individual dos usuários',
     };
     const label = labelMap[key];
+    const auditMessage =
+      key === 'assinaturaManualUsuarios'
+        ? buildUserManualSignatureAuditMessage({
+            action: checked ? 'company_authorized' : 'company_revoked',
+            companyName: client.nome,
+          })
+        : `${checked ? 'Atribuiu' : 'Removeu'} permissão de ${label} para ${client.nome}`;
     onUpdateState(
       (prev) => ({
         ...prev,
@@ -891,12 +915,16 @@ export function ClientAreaView({
           };
         }),
       }),
-      `${checked ? 'Atribuiu' : 'Removeu'} permissão de ${label} para ${client.nome}`,
+      auditMessage,
     );
     onNotify(
-      checked
-        ? `Permissão de ${label} atribuída exclusivamente para ${client.nome}.`
-        : `Permissão de ${label} removida de ${client.nome}.`,
+      key === 'assinaturaManualUsuarios'
+        ? checked
+          ? `Assinatura manual individual autorizada para ${client.nome} e todos os seus usuários vinculados.`
+          : `Assinatura manual individual revogada para ${client.nome} e seus usuários vinculados.`
+        : checked
+          ? `Permissão de ${label} atribuída exclusivamente para ${client.nome}.`
+          : `Permissão de ${label} removida de ${client.nome}.`,
       true,
     );
   };
@@ -1207,7 +1235,51 @@ export function ClientAreaView({
                   Portal pendente de liberação do Auditor Master
                 </span>
               )}
+              {signingUser && (
+                <button
+                  type="button"
+                  data-testid="area-own-signature-btn"
+                  onClick={() => setOwnSignatureModalOpen(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap shadow-xs ${
+                    signingUser.assinaturaManualUrl
+                      ? 'border-[#86EFAC] dark:border-[#34D399]/45 bg-[#ECFDF5] dark:bg-[#0E7A54]/30 text-[#065F46] dark:text-[#86EFAC] hover:bg-[#D1FAE5]'
+                      : 'border-[#CBD5E1] dark:border-white/18 bg-white dark:bg-white/10 text-[#0F172A] dark:text-white hover:border-[#0D9488] hover:bg-[#F0FDFA] dark:hover:bg-white/15'
+                  }`}
+                >
+                  <PenTool className="h-3.5 w-3.5" />
+                  {signingUser.assinaturaManualUrl ? 'Minha assinatura (ativa)' : 'Minha assinatura manual'}
+                </button>
+              )}
             </div>
+            )}
+            {isCompanyRestricted && signingUser && (
+              <div className="flex flex-wrap items-center gap-2 2xl:justify-end">
+                <button
+                  type="button"
+                  data-testid="area-own-signature-btn"
+                  onClick={() => setOwnSignatureModalOpen(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap shadow-xs ${
+                    isUserManualSignatureAuthorizedForCompany({
+                      company: client,
+                      isInternalOfficeUser,
+                    })
+                      ? signingUser.assinaturaManualUrl
+                        ? 'border-[#86EFAC] dark:border-[#34D399]/45 bg-[#ECFDF5] dark:bg-[#0E7A54]/30 text-[#065F46] dark:text-[#86EFAC] hover:bg-[#D1FAE5]'
+                        : 'border-[#0D9488]/40 bg-white dark:bg-white/10 text-[#0F172A] dark:text-white hover:bg-[#F0FDFA]'
+                      : 'border-[#CBD5E1] dark:border-white/18 bg-slate-50 dark:bg-white/5 text-[#64748B] dark:text-slate-400'
+                  }`}
+                >
+                  <PenTool className="h-3.5 w-3.5" />
+                  {isUserManualSignatureAuthorizedForCompany({
+                    company: client,
+                    isInternalOfficeUser,
+                  })
+                    ? signingUser.assinaturaManualUrl
+                      ? 'Minha assinatura (ativa)'
+                      : 'Minha assinatura manual'
+                    : 'Assinatura manual (aguardando Master)'}
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1380,6 +1452,30 @@ export function ClientAreaView({
                   className="h-4 w-4 rounded accent-[#0A1D3B] dark:accent-[#E5BD59] cursor-pointer"
                 />
                 <span>RADAR</span>
+              </label>
+              <label
+                title={
+                  isRealMaster
+                    ? 'Autoriza a empresa e todos os usuários vinculados a cadastrarem e aplicarem suas assinaturas manuais individuais em documentos'
+                    : 'Somente o Auditor Master pode autorizar assinatura manual individual para esta empresa'
+                }
+                className={`inline-flex items-center gap-1.5 font-semibold select-none ${
+                  isRealMaster
+                    ? 'text-[#0A1D3B] dark:text-[#F5D67B] cursor-pointer'
+                    : 'text-[#64748B] dark:text-slate-500 cursor-not-allowed opacity-75'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="autonomy-user-manual-signature-checkbox"
+                  disabled={!isRealMaster}
+                  checked={Boolean(clientPortalPerms.assinaturaManualUsuarios)}
+                  onChange={(e) =>
+                    handleToggleClientPortalFeature('assinaturaManualUsuarios', e.target.checked)
+                  }
+                  className="h-4 w-4 rounded accent-[#0A1D3B] dark:accent-[#E5BD59] cursor-pointer disabled:cursor-not-allowed"
+                />
+                <span>Assinatura manual dos usuários</span>
               </label>
             </div>
 
@@ -2715,6 +2811,13 @@ export function ClientAreaView({
           );
           onNotify('Logo e slogan da empresa atualizados.', true);
         }}
+        onNotify={onNotify}
+      />
+
+      <OwnManualSignatureModal
+        open={ownSignatureModalOpen}
+        company={client}
+        onClose={() => setOwnSignatureModalOpen(false)}
         onNotify={onNotify}
       />
 

@@ -66,8 +66,9 @@ import {
 } from '../utils/unifiedFinancialEngine';
 import {
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import {
   buildClientReceiptFromPortalBill,
   buildSettlementReceiptContextFromPortalBill,
@@ -141,6 +142,7 @@ export function ClientFinancialPortalWorkspace({
   onNotify,
 }: ClientFinancialPortalWorkspaceProps) {
   const { confirmAction, confirmDelete } = useConfirmAction();
+  const { currentUser: signingUser, isInternalOfficeUser } = useSigningUser();
   const today = todayIso();
   const currentMonth = today.slice(0, 7);
   const effectiveActorName = actorName?.trim() || client.nome;
@@ -1007,9 +1009,15 @@ export function ClientFinancialPortalWorkspace({
     setSettleBillNotes(bill.observacoes || '');
     setSettleBillGenerateReceipt(true);
     setSettleBillConfirmStep(false);
-    const hasManual = Boolean(resolveCompanyManualSignature(client, state.config.prest));
+    const resolved = resolveDocumentManualSignature({
+      currentUser: signingUser,
+      company: client,
+      provider: state.config.prest,
+      isInternalOfficeUser,
+    });
     setSettleBillSigning({
-      useManualSignature: hasManual,
+      useManualSignature: Boolean(resolved.active),
+      manualSignatureScope: resolved.effectiveScope,
       useDigitalCertificate: false,
       certificateId: '',
     });
@@ -1114,7 +1122,12 @@ export function ClientFinancialPortalWorkspace({
       `Baixa rápida de ${brl(remaining)} em conta a ${bill.tipo} (${client.nome}: ${bill.descricao} · Recibo ${receiptNumber}) por ${effectiveActorName}`,
     );
 
-    const hasManual = Boolean(resolveCompanyManualSignature(client, state.config.prest));
+    const resolvedQuick = resolveDocumentManualSignature({
+      currentUser: signingUser,
+      company: client,
+      provider: state.config.prest,
+      isInternalOfficeUser,
+    });
     const ctx = buildSettlementReceiptContextFromPortalBill(state, receiptBillForAmount, client, {
       date: settledDate,
       forma: settledMethod,
@@ -1132,7 +1145,8 @@ export function ClientFinancialPortalWorkspace({
       justSettled: true,
       autoShowInlinePdf: true,
       initialSelection: {
-        useManualSignature: hasManual,
+        useManualSignature: Boolean(resolvedQuick.active),
+        manualSignatureScope: resolvedQuick.effectiveScope,
         useDigitalCertificate: false,
         certificateId: '',
       },

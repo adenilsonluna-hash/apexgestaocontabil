@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   FileEdit,
+  KeyRound,
   Lock,
   Mail,
   Moon,
@@ -108,7 +109,7 @@ interface LoginScreenProps {
     newPasswordHash: { salt: string; h: string },
     context: {
       source: 'recovery_channel' | 'forced_change' | 'first_access_onboarding';
-      channel?: PasswordRecoveryChannel | 'sms';
+      channel?: PasswordRecoveryChannel | 'sms' | 'master_assisted';
       verifiedAtIso?: string;
     },
   ) => void;
@@ -255,9 +256,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   // First-access onboarding state (approved Portal do Cliente user with default password 123456)
   const [firstAccessUser, setFirstAccessUser] = useState<LocalUser | null>(null);
   const [firstAccessChannel, setFirstAccessChannel] = useState<'sms' | 'email'>('email');
+  const [firstAccessMasterMode, setFirstAccessMasterMode] = useState(false);
+  const [firstAccessVerifiedVia, setFirstAccessVerifiedVia] = useState<
+    'sms' | 'email' | 'master_assisted'
+  >('email');
   const [firstAccessChallengeToken, setFirstAccessChallengeToken] = useState('');
   const [firstAccessCode, setFirstAccessCode] = useState('');
-  const [firstAccessCooldownSec, setFirstAccessCooldownSec] = useState(0);
+  const [firstAccessCooldownByChannel, setFirstAccessCooldownByChannel] = useState<{
+    sms: number;
+    email: number;
+  }>({ sms: 0, email: 0 });
   const [firstAccessDeliveryState, setFirstAccessDeliveryState] = useState<{
     status: 'idle' | 'sent' | 'provider_unconfigured' | 'failed';
     detail: string;
@@ -276,13 +284,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [twoFactorDestination, setTwoFactorDestination] = useState('');
   const [twoFactorCode, setTwoFactorCode] = useState('');
 
+  const activeFirstAccessCooldownSec = firstAccessCooldownByChannel[firstAccessChannel] || 0;
+
   useEffect(() => {
-    if (firstAccessCooldownSec <= 0) return;
+    if (firstAccessCooldownByChannel.sms <= 0 && firstAccessCooldownByChannel.email <= 0) return;
     const id = window.setInterval(() => {
-      setFirstAccessCooldownSec((prev) => (prev > 1 ? prev - 1 : 0));
+      setFirstAccessCooldownByChannel((prev) => ({
+        sms: prev.sms > 1 ? prev.sms - 1 : 0,
+        email: prev.email > 1 ? prev.email - 1 : 0,
+      }));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [firstAccessCooldownSec]);
+  }, [firstAccessCooldownByChannel.sms, firstAccessCooldownByChannel.email]);
 
   const firstAccessChannels = useMemo(
     () => (firstAccessUser ? resolveFirstAccessChannels(firstAccessUser, team) : []),
@@ -512,8 +525,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         const channels = resolveFirstAccessChannels(found, team);
         setFirstAccessUser(found);
         setFirstAccessChannel(channels[0]?.channel || 'email');
+        setFirstAccessMasterMode(false);
+        setFirstAccessVerifiedVia(channels[0]?.channel || 'email');
         setFirstAccessChallengeToken('');
         setFirstAccessCode('');
+        setFirstAccessCooldownByChannel({ sms: 0, email: 0 });
         setFirstAccessVerifiedProof('');
         setFirstAccessVerifiedAtIso('');
         setFirstAccessNewPassword('');
@@ -542,7 +558,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         try {
           const response = await fetch('/api/auth/recovery/dispatch', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'apex-ui',
+            },
             body: JSON.stringify({
               userId: found.id,
               userName: linkedTeam?.nome || found.nome,
@@ -603,7 +622,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const response = await fetch('/api/auth/recovery/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           challengeId: twoFactorChallengeId,
           userId: twoFactorUser.id,
@@ -764,13 +786,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       );
       return;
     }
-    if (firstAccessCooldownSec > 0) return;
+    if (activeFirstAccessCooldownSec > 0) return;
 
+    setFirstAccessMasterMode(false);
     setLoading(true);
     try {
       const response = await fetch('/api/auth/first-access/send-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           userId: firstAccessUser.id,
           userName: firstAccessUser.nome,
@@ -793,15 +819,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       if (!response.ok || !data.ok) {
         if (data.retryAfterSec) {
-          setFirstAccessCooldownSec(data.retryAfterSec);
+          setFirstAccessCooldownByChannel((prev) => ({
+            ...prev,
+            [selectedOpt.channel]: data.retryAfterSec || 0,
+          }));
         }
-        setError(data.error || 'Não foi possível enviar o código de verificação.');
+        setError(
+          data.error ||
+            `Não foi possível enviar o código de verificação (HTTP ${response.status}). Tente o outro canal ou utilize o código do Auditor Master.`,
+        );
         return;
       }
 
-      setFirstAccessCooldownSec(data.resendCooldownSec || 60);
-
       if (data.delivered && data.challengeToken) {
+        setFirstAccessCooldownByChannel((prev) => ({
+          ...prev,
+          [selectedOpt.channel]: data.resendCooldownSec || 60,
+        }));
         setFirstAccessChallengeToken(data.challengeToken);
         setFirstAccessCode('');
         setFirstAccessDeliveryState({
@@ -831,12 +865,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const handleFirstAccessVerifyCode = async (e: React.FormEvent) => {
     e.preventDefault();
     clearFeedback();
-    if (!firstAccessUser || !firstAccessChallengeToken) {
+    if (!firstAccessUser) return;
+
+    const usingMasterCode = firstAccessMasterMode;
+    const selectedOpt = firstAccessChannels.find((c) => c.channel === firstAccessChannel);
+    if (!usingMasterCode && (!firstAccessChallengeToken || !selectedOpt)) {
       setError('Solicite primeiro o envio de um código de verificação válido.');
       return;
     }
-    const selectedOpt = firstAccessChannels.find((c) => c.channel === firstAccessChannel);
-    if (!selectedOpt) return;
 
     const cleanCode = firstAccessCode.replace(/\D/g, '');
     if (cleanCode.length !== 6) {
@@ -844,16 +880,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       return;
     }
 
+    // Read the freshest LocalUser record so a recently generated firstAccessMasterToken is picked up
+    const latestUser = users.find((u) => u.id === firstAccessUser.id) || firstAccessUser;
+
     setLoading(true);
     try {
       const response = await fetch('/api/auth/first-access/verify-code', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           userId: firstAccessUser.id,
-          channel: selectedOpt.channel,
-          destination: selectedOpt.destination,
-          challengeToken: firstAccessChallengeToken,
+          channel: usingMasterCode ? 'master_assisted' : selectedOpt!.channel,
+          destination: usingMasterCode ? 'master_assisted' : selectedOpt!.destination,
+          challengeToken: usingMasterCode
+            ? latestUser.firstAccessMasterToken || ''
+            : firstAccessChallengeToken,
           code: cleanCode,
         }),
       });
@@ -875,6 +919,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
+      setFirstAccessVerifiedVia(usingMasterCode ? 'master_assisted' : selectedOpt!.channel);
       setFirstAccessVerifiedProof(data.verificationProof);
       setFirstAccessVerifiedAtIso(data.verifiedAtIso || new Date().toISOString());
       setInfoMsg(
@@ -891,7 +936,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     e.preventDefault();
     clearFeedback();
     if (!firstAccessUser || !firstAccessVerifiedProof) {
-      setError('Confirme sua identidade por SMS ou e-mail antes de alterar sua senha.');
+      setError('Confirme sua identidade por SMS, e-mail ou código do Auditor Master antes de alterar sua senha.');
       return;
     }
     const evalRes = validateNewStrongPassword(firstAccessNewPassword, firstAccessConfirmPassword);
@@ -910,16 +955,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         h: creds.h,
         mustChangePassword: false,
         firstAccessPending: false,
+        firstAccessMasterToken: undefined,
+        firstAccessMasterTokenExpiresAt: undefined,
         firstAccessVerifiedAtIso: firstAccessVerifiedAtIso || nowIso,
-        firstAccessChannel,
+        firstAccessChannel: firstAccessVerifiedVia,
         passwordChangedAtIso: nowIso,
       };
       onCompletePasswordReset(firstAccessUser.id, creds, {
         source: 'first_access_onboarding',
-        channel: firstAccessChannel,
+        channel: firstAccessVerifiedVia,
         verifiedAtIso: firstAccessVerifiedAtIso || nowIso,
       });
       setFirstAccessUser(null);
+      setFirstAccessMasterMode(false);
       setFirstAccessVerifiedProof('');
       setFirstAccessChallengeToken('');
       setFirstAccessNewPassword('');
@@ -1017,7 +1065,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const response = await fetch('/api/auth/recovery/dispatch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           userId: recoveryProfile.authUser.id,
           userName: recoveryProfile.teamMember?.nome || recoveryProfile.authUser.nome,
@@ -1098,7 +1149,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const response = await fetch('/api/auth/recovery/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           challengeId: recoveryChallengeId,
           userId: recoveryProfile.authUser.id,
@@ -2525,20 +2579,39 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                           {firstAccessChannels.length > 0 && (
                             <button
                               type="button"
-                              disabled={loading || firstAccessCooldownSec > 0}
+                              disabled={loading || activeFirstAccessCooldownSec > 0}
                               data-testid="first-access-send-code-btn"
                               onClick={() => void handleFirstAccessSendCode()}
                               className="w-full min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] px-4 py-2.5 text-xs font-extrabold uppercase tracking-wide transition disabled:opacity-60 cursor-pointer"
                             >
                               {loading
                                 ? 'Enviando código...'
-                                : firstAccessCooldownSec > 0
-                                  ? `Reenviar código em ${firstAccessCooldownSec}s`
+                                : activeFirstAccessCooldownSec > 0
+                                  ? `Reenviar código em ${activeFirstAccessCooldownSec}s`
                                   : firstAccessChallengeToken
                                     ? 'Reenviar código de verificação'
                                     : 'Enviar código de verificação'}
                             </button>
                           )}
+
+                          {/* Option to validate a single-use 6-digit code issued directly by the Auditor Master */}
+                          <button
+                            type="button"
+                            data-testid="first-access-master-code-toggle"
+                            onClick={() => {
+                              clearFeedback();
+                              setFirstAccessMasterMode((prev) => !prev);
+                              setFirstAccessCode('');
+                            }}
+                            className="w-full rounded-xl border border-[#D4A437]/55 bg-[#FFFDF7] dark:bg-[#0D1A2E] hover:bg-[#FFF7E2] dark:hover:bg-[#132440] text-[#7A560B] dark:text-[#F1CF7A] px-3.5 py-2.5 text-xs font-bold transition cursor-pointer flex items-center justify-center gap-2"
+                          >
+                            <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {firstAccessMasterMode
+                                ? 'Ocultar campo de código do Auditor Master'
+                                : 'Já recebi o código de confirmação do Auditor Master'}
+                            </span>
+                          </button>
                         </div>
 
                         {/* Honest delivery feedback (never simulates fake SMS/email delivery) */}
@@ -2554,9 +2627,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                             <p className="leading-relaxed">{firstAccessDeliveryState.detail}</p>
                             <p className="text-[11px] opacity-90">
                               Por segurança, o sistema não simula códigos nem libera a alteração de
-                              senha sem validação real do canal escolhido. Tente o outro canal
-                              cadastrado ou solicite ao Administrador Master a configuração do
-                              provedor no servidor.
+                              senha sem validação real. Você pode tentar o outro canal cadastrado ou
+                              solicitar ao Auditor Master o <strong>código de confirmação de 1º acesso</strong>{' '}
+                              em <em>Equipe e Auditoria → Liberações Externas</em> e informá-lo no botão acima.
                             </p>
                           </div>
                         )}
@@ -2564,22 +2637,35 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         {firstAccessDeliveryState.status === 'failed' && (
                           <div
                             data-testid="first-access-delivery-failed"
-                            className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:text-rose-200"
+                            className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:text-rose-200 space-y-1"
                           >
-                            <strong>Falha no envio:</strong> {firstAccessDeliveryState.detail}
+                            <div>
+                              <strong>Falha no envio:</strong> {firstAccessDeliveryState.detail}
+                            </div>
+                            <div className="text-[11px] opacity-90">
+                              Tente o outro canal cadastrado ou informe o código de confirmação
+                              fornecido pelo Auditor Master.
+                            </div>
                           </div>
                         )}
 
-                        {firstAccessDeliveryState.status === 'sent' && firstAccessChallengeToken && (
+                        {((firstAccessDeliveryState.status === 'sent' && firstAccessChallengeToken) ||
+                          firstAccessMasterMode) && (
                           <form
                             onSubmit={handleFirstAccessVerifyCode}
                             className="space-y-3 pt-2 border-t border-[#E3EAF4] dark:border-[#1E3558]"
                           >
                             <div
-                              data-testid="first-access-delivery-sent"
+                              data-testid={
+                                firstAccessMasterMode
+                                  ? 'first-access-master-code-notice'
+                                  : 'first-access-delivery-sent'
+                              }
                               className="rounded-lg border border-emerald-200 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/35 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
                             >
-                              {firstAccessDeliveryState.detail}
+                              {firstAccessMasterMode
+                                ? 'Informe o código de 6 dígitos de uso único fornecido pelo Auditor Master (válido por 10 minutos).'
+                                : firstAccessDeliveryState.detail}
                             </div>
                             <div>
                               <label htmlFor="first-access-otp" className={LABEL_CLASS}>

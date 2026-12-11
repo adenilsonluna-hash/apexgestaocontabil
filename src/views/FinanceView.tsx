@@ -128,8 +128,9 @@ import {
 } from '../components/SettlementReceiptModal';
 import {
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import {
   buildSettlementReceiptContextFromLedger,
   generateSettlementReceiptPdf,
@@ -179,6 +180,7 @@ export function FinanceView({
   onNotify,
 }: FinanceViewProps) {
   const { confirmAction } = useConfirmAction();
+  const { currentUser: signingUser, isInternalOfficeUser } = useSigningUser();
   const today = todayIso();
   const effectiveActorName =
     actorName?.trim() || state.config.prest.contador || state.config.prest.nome || 'Equipe APEX';
@@ -915,9 +917,15 @@ export function FinanceView({
       entry.tipo === 'p'
         ? (entry.cli ? state.c.find((c) => c.id === entry.cli) : null) || effectivePayableOwner
         : selfOfficeClient;
-    const hasManual = Boolean(resolveCompanyManualSignature(ownerForSig, state.config.prest));
+    const resolved = resolveDocumentManualSignature({
+      currentUser: signingUser,
+      company: ownerForSig,
+      provider: state.config.prest,
+      isInternalOfficeUser,
+    });
     setSSigningSelection({
-      useManualSignature: hasManual,
+      useManualSignature: Boolean(resolved.active),
+      manualSignatureScope: resolved.effectiveScope,
       useDigitalCertificate: false,
       certificateId: '',
     });

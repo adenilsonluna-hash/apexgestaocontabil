@@ -1,5 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Building2, CheckSquare, KeyRound, ShieldCheck, Square, UserCheck, X } from 'lucide-react';
+import React, { ChangeEvent, useEffect, useId, useMemo, useState } from 'react';
+import {
+  Building2,
+  CheckCircle2,
+  CheckSquare,
+  KeyRound,
+  PenTool,
+  ShieldCheck,
+  Square,
+  Trash2,
+  Upload,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import {
   Client,
   StaffPermissions,
@@ -8,6 +20,9 @@ import {
   UserDocType,
   UserRole,
 } from '../types/apex';
+import { useMatchedSignatureUrl } from '../hooks/useMatchedSignatureUrl';
+import { readImageFileAsPngDataUrl } from '../utils/documentSignaturePipeline';
+import { validateSignatureImageFile } from '../utils/userManualSignature';
 import { DEFAULT_STAFF_PERMISSIONS, resolveStaffPermissions } from '../utils/finance';
 import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
 import {
@@ -62,6 +77,9 @@ const createInitialDraft = (member: TeamMember | null): UnifiedUserDraft => {
       accountantDefault: false,
       twoFactorEnabled: false,
       twoFactorChannel: 'email',
+      assinaturaManualUrl: '',
+      assinaturaManualNome: '',
+      assinaturaManualAtualizadaEm: undefined,
       permissions: syncStaffPermissionsFromAccess(
         defaultRole,
         defaultModules,
@@ -96,6 +114,9 @@ const createInitialDraft = (member: TeamMember | null): UnifiedUserDraft => {
     accountantDefault: Boolean(member.accountantDefault),
     twoFactorEnabled: Boolean(member.twoFactorEnabled),
     twoFactorChannel: member.twoFactorChannel || 'email',
+    assinaturaManualUrl: member.assinaturaManualUrl || '',
+    assinaturaManualNome: member.assinaturaManualNome || '',
+    assinaturaManualAtualizadaEm: member.assinaturaManualAtualizadaEm,
     permissions: resolvedPerms,
   };
 };
@@ -109,12 +130,20 @@ export const UnifiedUserFormModal: React.FC<UnifiedUserFormModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const sigUploadId = useId();
   const [draft, setDraft] = useState<UnifiedUserDraft>(() => createInitialDraft(editingMember));
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loginManuallyEdited, setLoginManuallyEdited] = useState(Boolean(editingMember));
+  const [uploadingSignature, setUploadingSignature] = useState(false);
+  const [signatureError, setSignatureError] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const matchedSignaturePreviewUrl = useMatchedSignatureUrl(
+    draft.assinaturaManualUrl || undefined,
+    [255, 255, 255],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -122,6 +151,8 @@ export const UnifiedUserFormModal: React.FC<UnifiedUserFormModalProps> = ({
     setPassword('');
     setConfirmPassword('');
     setLoginManuallyEdited(Boolean(editingMember));
+    setUploadingSignature(false);
+    setSignatureError('');
     setError('');
     setSaving(false);
   }, [open, editingMember]);
@@ -242,6 +273,44 @@ export const UnifiedUserFormModal: React.FC<UnifiedUserFormModalProps> = ({
       ...prev,
       permissions: nextSynced,
       ...(key === 'assinarDocumentos' ? { isAccountant: nextActions.assinarDocumentos } : {}),
+    }));
+  };
+
+  const handleSignatureFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSignatureError('');
+    const validation = validateSignatureImageFile(file);
+    if (!validation.ok) {
+      setSignatureError(validation.error);
+      return;
+    }
+    setUploadingSignature(true);
+    try {
+      const cleanedPng = await readImageFileAsPngDataUrl(file);
+      setDraft((prev) => ({
+        ...prev,
+        assinaturaManualUrl: cleanedPng,
+        assinaturaManualNome: prev.assinaturaManualNome?.trim() || prev.nome.trim(),
+        assinaturaManualAtualizadaEm: new Date().toISOString(),
+      }));
+    } catch (err) {
+      setSignatureError(
+        err instanceof Error ? err.message : 'Não foi possível processar a imagem da assinatura.',
+      );
+    } finally {
+      setUploadingSignature(false);
+    }
+  };
+
+  const handleRemoveSignature = () => {
+    setSignatureError('');
+    setDraft((prev) => ({
+      ...prev,
+      assinaturaManualUrl: '',
+      assinaturaManualNome: '',
+      assinaturaManualAtualizadaEm: undefined,
     }));
   };
 
@@ -656,6 +725,108 @@ export const UnifiedUserFormModal: React.FC<UnifiedUserFormModalProps> = ({
                 )}
               </div>
             )}
+            {/* Individual Manual Signature Section */}
+            <div
+              data-testid="user-modal-signature-section"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-900/50 p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <PenTool className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-slate-900 dark:text-white">
+                      Imagem de Assinatura Manual Individual
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Assinatura exclusiva deste usuário vinculada à empresa selecionada (separada da assinatura institucional da empresa).
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor={sigUploadId}
+                    data-testid="user-modal-signature-upload-btn"
+                    className={`inline-flex items-center gap-1.5 rounded-xl border border-teal-600/35 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 transition ${
+                      uploadingSignature ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                    }`}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>
+                      {uploadingSignature
+                        ? 'Processando...'
+                        : draft.assinaturaManualUrl
+                          ? 'Substituir assinatura'
+                          : 'Enviar assinatura'}
+                    </span>
+                  </label>
+                  <input
+                    id={sigUploadId}
+                    data-testid="user-modal-signature-input"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(e) => void handleSignatureFileChange(e)}
+                    className="sr-only"
+                  />
+                  {draft.assinaturaManualUrl && (
+                    <button
+                      type="button"
+                      data-testid="user-modal-signature-remove-btn"
+                      onClick={handleRemoveSignature}
+                      className="inline-flex items-center gap-1 rounded-xl border border-rose-200 dark:border-rose-500/40 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Remover</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {signatureError && (
+                <div className="rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-3 py-1.5 text-[11px] font-semibold text-rose-800 dark:text-rose-200">
+                  {signatureError}
+                </div>
+              )}
+
+              {draft.assinaturaManualUrl ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                  <div className="rounded-xl bg-white px-4 py-3 border border-slate-200 flex flex-col items-center justify-center">
+                    <img
+                      data-testid="user-modal-signature-preview"
+                      src={matchedSignaturePreviewUrl || draft.assinaturaManualUrl}
+                      alt={`Assinatura manual de ${draft.nome || 'usuário'}`}
+                      className="h-14 max-w-[220px] object-contain mx-auto border-0 shadow-none bg-transparent mix-blend-multiply"
+                    />
+                    <div className="w-40 border-t border-slate-400/70 mt-1" />
+                    <span className="mt-1 text-[10px] font-bold text-emerald-700 inline-flex items-center gap-1">
+                      <CheckCircle2 className="h-3 w-3" />
+                      Assinatura pronta (fundo limpo e sem borda)
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      Nome exibido na assinatura
+                      <input
+                        type="text"
+                        data-testid="user-modal-signature-name"
+                        value={draft.assinaturaManualNome || ''}
+                        onChange={(e) =>
+                          setDraft((prev) => ({ ...prev, assinaturaManualNome: e.target.value }))
+                        }
+                        placeholder={draft.nome || 'Nome do usuário responsável'}
+                        className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium focus:border-teal-500"
+                      />
+                    </label>
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Identifica automaticamente o usuário responsável em recibos, declarações e documentos autorizados. Alterações são registradas no Relatório de Auditoria e Segurança.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Nenhuma assinatura individual cadastrada. Aceita PNG, JPG ou WebP com remoção automática de fundo.
+                </p>
+              )}
+            </div>
           </section>
 
           {/* Section 2: Perfil e Controle de Acessos */}

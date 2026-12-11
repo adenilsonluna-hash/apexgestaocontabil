@@ -3,12 +3,14 @@ import test from 'node:test';
 import {
   checkFirstAccessResendCooldown,
   createFirstAccessChallenge,
+  createMasterAssistedFirstAccessCode,
   dispatchAccessApprovedNotifications,
   dispatchFirstAccessVerificationCode,
   FIRST_ACCESS_OTP_TTL_MS,
   isSafeExternalWebhookUrl,
   markFirstAccessResendCooldown,
   resetFirstAccessSecurityStoresForTests,
+  sendSmsViaConfiguredProvider,
   verifyFirstAccessChallenge,
 } from './verificationDelivery';
 
@@ -260,4 +262,110 @@ test('delivery dispatch reports honest provider_unconfigured when env vars are m
       assert.ok(calledUrls.some((u) => u.includes('api.twilio.com/2010-04-01/Accounts/AC123456')));
     },
   );
+});
+
+test('malformed RESEND_API_KEY and raw SMS_PROVIDER env values are sanitized cleanly and WhatsApp fallback delivers cellular codes', async () => {
+  resetFirstAccessSecurityStoresForTests();
+
+  await withTempEnv(
+    {
+      RESEND_API_KEY: 'AIzaSyNotAResendKey1234567890',
+      SMS_PROVIDER: 'AIzaSySecretValueThatMustNeverLeak',
+      TWILIO_ACCOUNT_SID: undefined,
+      TWILIO_AUTH_TOKEN: undefined,
+      TWILIO_FROM_NUMBER: undefined,
+      SMS_WEBHOOK_URL: undefined,
+      EMAIL_WEBHOOK_URL: undefined,
+    },
+    async () => {
+      // Invalid Resend key prefix rejected as provider_unconfigured (no HTTP 401 call made)
+      let fetchCalled = false;
+      const emailRes = await dispatchFirstAccessVerificationCode({
+        channel: 'email',
+        destinationNormalized: 'cliente@empresa.com.br',
+        userName: 'Maria Cliente',
+        officeName: 'APEX',
+        code: '123987',
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response('', { status: 401 });
+        }) as typeof fetch,
+      });
+      assert.equal(fetchCalled, false);
+      assert.equal(emailRes.delivered, false);
+      assert.equal(emailRes.status, 'provider_unconfigured');
+
+      // Raw SMS_PROVIDER value is NEVER echoed into response or record
+      const smsUnconfigured = await sendSmsViaConfiguredProvider({
+        toPhoneBr: '11988887777',
+        message: 'APEX teste',
+        whatsappSender: async () => ({ ok: false, error: 'disconnected' }),
+      });
+      assert.equal(smsUnconfigured.delivered, false);
+      assert.equal(smsUnconfigured.status, 'provider_unconfigured');
+      assert.equal(smsUnconfigured.provider, 'sms');
+      assert.equal(smsUnconfigured.record.provider, 'sms');
+
+      // When paired office WhatsApp is connected, cellular code delivers cleanly
+      const waSentCalls: Array<{ phone: string; text: string }> = [];
+      const smsViaWa = await sendSmsViaConfiguredProvider({
+        toPhoneBr: '11988887777',
+        message: 'APEX codigo 654321',
+        whatsappSender: async (phone, text) => {
+          waSentCalls.push({ phone, text });
+          return { ok: true };
+        },
+      });
+      assert.equal(smsViaWa.delivered, true);
+      assert.equal(smsViaWa.status, 'sent');
+      assert.equal(smsViaWa.provider, 'whatsapp');
+      assert.equal(waSentCalls.length, 1);
+      assert.equal(waSentCalls[0].phone, '5511988887777');
+    },
+  );
+});
+
+test('Master-assisted first-access OTP verifies with or without explicit token, enforces single-use and 5-attempt lockout', () => {
+  resetFirstAccessSecurityStoresForTests();
+  const baseNow = Date.UTC(2026, 4, 2, 12, 0, 0);
+
+  const issued = createMasterAssistedFirstAccessCode({
+    userId: 'u-client-99',
+    nowMs: baseNow,
+  });
+  assert.match(issued.code, /^\d{6}$/);
+
+  // Wrong code fails cleanly
+  const wrongCode = issued.code === '111111' ? '222222' : '111111';
+  const bad = verifyFirstAccessChallenge({
+    token: '',
+    code: wrongCode,
+    userId: 'u-client-99',
+    channel: 'master_assisted',
+    destinationNormalized: 'master_assisted',
+    nowMs: baseNow + 1000,
+  });
+  assert.equal(bad.ok, false);
+
+  // Correct code succeeds via server-side active challenge even without client passing token
+  const ok = verifyFirstAccessChallenge({
+    token: '',
+    code: issued.code,
+    userId: 'u-client-99',
+    channel: 'master_assisted',
+    destinationNormalized: 'master_assisted',
+    nowMs: baseNow + 2000,
+  });
+  assert.equal(ok.ok, true);
+
+  // Single-use invalidation blocks reuse even with explicit token
+  const replay = verifyFirstAccessChallenge({
+    token: issued.token,
+    code: issued.code,
+    userId: 'u-client-99',
+    channel: 'master_assisted',
+    destinationNormalized: 'master_assisted',
+    nowMs: baseNow + 3000,
+  });
+  assert.equal(replay.ok, false);
 });

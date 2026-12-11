@@ -225,6 +225,10 @@ export const PORTAL_PERMISSION_LIST: Array<[keyof PortalPermissions, string]> = 
   ['contasReceber', 'Gerenciar Contas a Receber exclusivas da empresa'],
   ['fornecedores', 'Cadastrar e gerenciar Fornecedores da empresa'],
   ['clientes', 'Cadastrar e gerenciar Clientes da empresa'],
+  [
+    'assinaturaManualUsuarios',
+    'Autorizar assinatura manual individual dos usuários vinculados à empresa',
+  ],
 ];
 
 export const DEFAULT_PERMISSIONS: PortalPermissions = {
@@ -241,6 +245,7 @@ export const DEFAULT_PERMISSIONS: PortalPermissions = {
   contasReceber: false,
   fornecedores: false,
   clientes: true,
+  assinaturaManualUsuarios: false,
 };
 
 export const DEFAULT_PROVIDER: ProviderConfig = {

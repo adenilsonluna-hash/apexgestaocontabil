@@ -6,6 +6,7 @@ import { GoogleGenAI } from '@google/genai';
 import {
   checkFirstAccessResendCooldown,
   createFirstAccessChallenge,
+  createMasterAssistedFirstAccessCode,
   dispatchAccessApprovedNotifications,
   dispatchFirstAccessVerificationCode,
   type FirstAccessChannel,
@@ -144,15 +145,26 @@ import { isSafeExternalUrl } from './urlSafety.ts';
 const isSameOriginApiMutation = (req: express.Request): boolean => {
   const requestedWith = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
   if (requestedWith === 'apex-ui') return true;
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
   const host = rawHost.split(',')[0].trim().toLowerCase();
-  if (!origin || !host) return false;
-  try {
-    return new URL(origin).host.toLowerCase() === host;
-  } catch {
-    return false;
+  if (!host) return false;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (origin) {
+    try {
+      if (new URL(origin).host.toLowerCase() === host) return true;
+    } catch {
+      return false;
+    }
   }
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (referer) {
+    try {
+      if (new URL(referer).host.toLowerCase() === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 };
 
 const extractRequestIp = (req: express.Request): string => {
@@ -2655,8 +2667,14 @@ export function createApiApp(): express.Express {
       code: challenge.code,
     });
 
-    // Apply resend cooldown after real dispatch attempt (even on provider_unconfigured to prevent spam)
-    markFirstAccessResendCooldown(cooldownKey);
+    // Only apply the full 60s resend cooldown after an actual successful dispatch;
+    // when delivery fails or the provider is unconfigured, use a brief 3s anti-spam guard
+    // so the user can immediately switch channels (SMS <-> E-mail) without being trapped.
+    if (delivery.delivered) {
+      markFirstAccessResendCooldown(cooldownKey, Date.now(), FIRST_ACCESS_RESEND_COOLDOWN_MS);
+    } else {
+      markFirstAccessResendCooldown(cooldownKey, Date.now(), 3_000);
+    }
 
     const maskedDestination =
       channel === 'email'
@@ -2670,9 +2688,37 @@ export function createApiApp(): express.Express {
       provider: delivery.provider,
       detail: delivery.detail,
       maskedDestination,
-      resendCooldownSec: Math.round(FIRST_ACCESS_RESEND_COOLDOWN_MS / 1000),
+      resendCooldownSec: delivery.delivered
+        ? Math.round(FIRST_ACCESS_RESEND_COOLDOWN_MS / 1000)
+        : 0,
       challengeToken: delivery.delivered ? challenge.token : undefined,
       expiresAt: delivery.delivered ? challenge.expiresAt : undefined,
+    });
+  });
+
+  app.post('/api/auth/first-access/master-code', (req, res) => {
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada para emissão de código do Auditor Master.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const userId = typeof body.userId === 'string' ? body.userId.trim().slice(0, 120) : '';
+    if (!userId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Identificação do usuário é obrigatória para gerar o código de primeiro acesso.',
+      });
+    }
+
+    const challenge = createMasterAssistedFirstAccessCode({ userId });
+    return res.status(200).json({
+      ok: true,
+      code: challenge.code,
+      challengeToken: challenge.token,
+      expiresAt: challenge.expiresAt,
     });
   });
 
@@ -2686,13 +2732,15 @@ export function createApiApp(): express.Express {
 
     const body = (req.body || {}) as Record<string, unknown>;
     const channel: FirstAccessChannel | null =
-      body.channel === 'email' || body.channel === 'sms' ? body.channel : null;
+      body.channel === 'email' || body.channel === 'sms' || body.channel === 'master_assisted'
+        ? body.channel
+        : null;
     const userId = typeof body.userId === 'string' ? body.userId.trim().slice(0, 120) : '';
     const token = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
     const code = typeof body.code === 'string' ? body.code.trim() : '';
     const rawDestination = typeof body.destination === 'string' ? body.destination : '';
 
-    if (!channel || !userId || !token || !code) {
+    if (!channel || !userId || !code || (channel !== 'master_assisted' && !token)) {
       return res.status(400).json({
         ok: false,
         error: 'Informe o código de 6 dígitos recebido para confirmar sua identidade.',

@@ -16,6 +16,10 @@ import {
   DocumentSigningSelection,
   resolveCompanyManualSignature,
 } from './documentSignaturePipeline';
+import {
+  resolveDocumentManualSignature,
+  SigningUserProfile,
+} from './userManualSignature';
 import { getEntryRemainingAmount } from './finance';
 import { uid } from './format';
 import {
@@ -328,12 +332,16 @@ export async function finalizeSettlementReceiptWithSignatures(params: {
   ctx: SettlementReceiptContext;
   selection: DocumentSigningSelection;
   hostedCerts: HostedA1CertificateMeta[];
+  signingUser?: SigningUserProfile | null;
+  isInternalOfficeUser?: boolean;
 }): Promise<{
   blob: Blob;
   filename: string;
   signedManually: boolean;
   signedDigitally: boolean;
   digitalWarning?: string;
+  manualSignatureSource?: 'user' | 'company' | 'office';
+  manualSignerName?: string;
 }> {
   const pdf = await generateSettlementReceiptPdf(params.state, params.ctx);
   const { selection, state, ctx, hostedCerts } = params;
@@ -348,11 +356,22 @@ export async function finalizeSettlementReceiptWithSignatures(params: {
   }
 
   const signingCompany = ctx.issuerCompany || undefined;
-  const resolvedManual = resolveCompanyManualSignature(signingCompany, state.config.prest);
+  const resolved = resolveDocumentManualSignature({
+    currentUser: params.signingUser,
+    company: signingCompany,
+    provider: state.config.prest,
+    isInternalOfficeUser: params.isInternalOfficeUser,
+    preferredScope: selection.manualSignatureScope,
+  });
+  const resolvedManual =
+    resolved.active ||
+    (selection.manualSignatureScope === 'user'
+      ? null
+      : resolveCompanyManualSignature(signingCompany, state.config.prest));
   const selectedCert =
     hostedCerts.find((c) => c.id === selection.certificateId) || hostedCerts[0] || null;
 
-  return applyDocumentFinalizationSignatures({
+  const result = await applyDocumentFinalizationSignatures({
     pdfBlob: pdf.blob,
     filename: pdf.filename,
     useManualSignature: selection.useManualSignature,
@@ -364,13 +383,20 @@ export async function finalizeSettlementReceiptWithSignatures(params: {
     certificateId: selection.certificateId || selectedCert?.id,
     selectedCertificate: selectedCert,
     signerName:
+      resolvedManual?.signerName ||
       signingCompany?.assinaturaManualNome ||
       signingCompany?.nome ||
       state.config.prest.contador ||
       state.config.prest.nome,
-    signerDoc: signingCompany?.doc || state.config.prest.cpf,
+    signerDoc: resolvedManual?.signerDoc || signingCompany?.doc || state.config.prest.cpf,
     location: state.config.prest.cidade || 'Brasil',
   });
+
+  return {
+    ...result,
+    manualSignatureSource: result.signedManually ? resolvedManual?.source : undefined,
+    manualSignerName: result.signedManually ? resolvedManual?.signerName : undefined,
+  };
 }
 
 export function buildSettlementReceiptContextFromLedger(

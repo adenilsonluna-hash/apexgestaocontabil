@@ -49,6 +49,10 @@ import {
   UnifiedUserDraft,
   validateAndBuildUnifiedUser,
 } from '../utils/users';
+import {
+  buildUserManualSignatureAuditMessage,
+  detectUserSignatureChange,
+} from '../utils/userManualSignature';
 
 interface UsersViewProps {
   state: AppState;
@@ -191,10 +195,21 @@ export const UsersView: React.FC<UsersViewProps> = ({
 
     onSyncAuthUsers((prevAuth) => mergeMemberIntoAuthUsers(prevAuth, member, passwordCredentials));
 
+    const previousMember = isEdit ? state.team.find((m) => m.id === member.id) : undefined;
+    const signatureChange = detectUserSignatureChange(previousMember, member);
     const modCount = member.papel === 'auditor' ? 'acesso total' : `${member.allowedModules?.length || 0} módulo(s)`;
-    const auditMsg = isEdit
+    const baseAuditMsg = isEdit
       ? `Atualizou usuário ${member.nome} (${member.codigo || member.user}) · Perfil ${ROLE_SHORT_LABELS[member.papel]} · ${modCount} · Empresa: ${binding.empresaNome}`
       : `Cadastrou usuário ${member.nome} (${member.codigo || member.user}) · Perfil ${ROLE_SHORT_LABELS[member.papel]} · ${modCount} · Empresa: ${binding.empresaNome}`;
+    const auditMsg =
+      signatureChange !== 'none'
+        ? `${baseAuditMsg} · ${buildUserManualSignatureAuditMessage({
+            action: signatureChange,
+            targetUserName: member.nome,
+            targetUserLogin: member.user,
+            companyName: binding.empresaNome,
+          })}`
+        : baseAuditMsg;
 
     onUpdateState(
       (prev) => {
@@ -546,7 +561,10 @@ export const UsersView: React.FC<UsersViewProps> = ({
     try {
       const notifRes = await fetch('/api/notifications/access-approved', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
         body: JSON.stringify({
           requestId: opts.request.id,
           protocolo: opts.request.protocolo,
@@ -581,6 +599,75 @@ export const UsersView: React.FC<UsersViewProps> = ({
       true,
     );
     return true;
+  };
+
+  const handleIssueMasterFirstAccessCode = async (
+    request: PortalRequest,
+  ): Promise<{ ok: true; code: string; expiresAt: number } | { ok: false; error: string }> => {
+    if (!isRealMaster) {
+      const err = 'Somente o Auditor Master (em sessão real) pode emitir código de confirmação de 1º acesso.';
+      onNotify(err);
+      return { ok: false, error: err };
+    }
+    const targetUser = authUsers.find(
+      (u) =>
+        (request.approvedUserId && u.id === request.approvedUserId) ||
+        (request.loginDesejado &&
+          u.user.trim().toLowerCase() === request.loginDesejado.trim().toLowerCase()),
+    );
+    if (!targetUser) {
+      const err = 'Usuário vinculado à solicitação não encontrado na base de autenticação.';
+      onNotify(err);
+      return { ok: false, error: err };
+    }
+    try {
+      const res = await fetch('/api/auth/first-access/master-code', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'apex-ui',
+        },
+        body: JSON.stringify({ userId: targetUser.id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        code?: string;
+        challengeToken?: string;
+        expiresAt?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.code || !data.challengeToken) {
+        const err = data.error || 'Não foi possível gerar o código de confirmação de 1º acesso.';
+        onNotify(err);
+        return { ok: false, error: err };
+      }
+
+      // Persist ONLY the signed non-plaintext HMAC token on LocalUser (NEVER the 6-digit code)
+      onSyncAuthUsers((prev) =>
+        prev.map((u) =>
+          u.id === targetUser.id
+            ? {
+                ...u,
+                firstAccessPending: true,
+                mustChangePassword: true,
+                firstAccessMasterToken: data.challengeToken,
+                firstAccessMasterTokenExpiresAt: data.expiresAt,
+              }
+            : u,
+        ),
+      );
+      onUpdateState(
+        (prev) => prev,
+        `Emitiu código temporário de confirmação de 1º acesso (validade 10 min) para ${targetUser.nome} (${targetUser.user})`,
+        request.cli ? { empresaId: request.cli, empresaNome: request.empresa } : undefined,
+      );
+      onNotify(`Código de confirmação de 1º acesso gerado para ${targetUser.nome} (válido por 10 minutos).`, true);
+      return { ok: true, code: data.code, expiresAt: data.expiresAt || Date.now() + 600_000 };
+    } catch {
+      const err = 'Falha de comunicação ao gerar o código de confirmação de 1º acesso.';
+      onNotify(err);
+      return { ok: false, error: err };
+    }
   };
 
   const handleRejectExternalUser = (request: PortalRequest, justificativa: string): boolean => {
@@ -855,11 +942,13 @@ export const UsersView: React.FC<UsersViewProps> = ({
         <ExternalUserApprovalsPanel
           requests={externalRequests}
           clients={state.c}
+          authUsers={authUsers}
           isRealMaster={isRealMaster}
           onStartAnalysis={handleStartExternalAnalysis}
           onRequestComplementation={handleRequestExternalComplementation}
           onApproveExternalUser={handleApproveExternalUser}
           onRejectExternalUser={handleRejectExternalUser}
+          onIssueMasterFirstAccessCode={handleIssueMasterFirstAccessCode}
           onOpenPublicRegistrationLink={
             onOpenCompanyRegistrationLink ? () => onOpenCompanyRegistrationLink('') : undefined
           }

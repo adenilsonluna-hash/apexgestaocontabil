@@ -11,8 +11,9 @@ import {
 import {
   applyDocumentFinalizationSignatures,
   DocumentSigningSelection,
-  resolveCompanyManualSignature,
 } from '../utils/documentSignaturePipeline';
+import { useSigningUser } from '../contexts/SigningUserContext';
+import { resolveDocumentManualSignature } from '../utils/userManualSignature';
 import { buildPdfPreviewTarget } from '../utils/confirmDelete';
 import { triggerDownload } from '../utils/storage';
 import { buildClientEntityRecords } from '../utils/voiceFormEngine';
@@ -34,6 +35,11 @@ export function DeclarationsTemplatesWorkspace({
   onPreviewFile,
   onNotify,
 }: DeclarationsTemplatesWorkspaceProps) {
+  const {
+    currentUser: signingUser,
+    isInternalOfficeUser,
+    onRecordDocumentSigningAudit,
+  } = useSigningUser();
   const [templateId, setTemplateId] = useState<AccountingDeclarationId>('faturamento_12m');
   const [selectedClientId, setSelectedClientId] = useState<string>(activeClientId || state.c?.[0]?.id || '');
   const [partnerName, setPartnerName] = useState('');
@@ -320,7 +326,14 @@ export function DeclarationsTemplatesWorkspace({
           : undefined;
 
       if (signingSelection.useManualSignature || signingSelection.useDigitalCertificate) {
-        const resolvedManual = resolveCompanyManualSignature(selectedClient, provider);
+        const resolved = resolveDocumentManualSignature({
+          currentUser: signingUser,
+          company: selectedClient,
+          provider,
+          isInternalOfficeUser,
+          preferredScope: signingSelection.manualSignatureScope,
+        });
+        const resolvedManual = resolved.active;
         const selectedCert =
           hostedCerts.find((c) => c.id === signingSelection.certificateId) ||
           hostedCerts[0] ||
@@ -335,17 +348,31 @@ export function DeclarationsTemplatesWorkspace({
           certificateId: signingSelection.certificateId || selectedCert?.id,
           selectedCertificate: selectedCert,
           signerName:
+            resolvedManual?.signerName ||
             selectedClient?.assinaturaManualNome ||
             selectedClient?.nome ||
             primaryAccountant?.nome ||
             provider?.contador ||
             officeName,
-          signerDoc: selectedClient?.doc || provider?.cpf,
+          signerDoc: resolvedManual?.signerDoc || selectedClient?.doc || provider?.cpf,
           location: provider?.cidade || 'Brasil',
         });
         finalBlob = signed.blob;
         finalFilename = signed.filename;
-        if (signed.signedManually) signSummary.push('assinatura manual');
+        if (signed.signedManually && resolvedManual) {
+          signSummary.push(
+            resolvedManual.source === 'user'
+              ? `assinatura manual individual (${resolvedManual.signerName})`
+              : 'assinatura manual',
+          );
+          onRecordDocumentSigningAudit?.({
+            documentLabel: `Declaração "${selectedTemplate.titulo}"`,
+            signatureSource: resolvedManual.source,
+            signerName: resolvedManual.signerName,
+            companyId: selectedClient?.id,
+            companyName: selectedClient?.nome || officeName,
+          });
+        }
         if (signed.signedDigitally) signSummary.push('certificado digital');
         if (signed.digitalWarning) {
           onNotify(signed.digitalWarning, true);
