@@ -1,11 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   CheckSquare,
+  Clock,
   Copy,
   ExternalLink,
+  FileSearch,
+  History,
   Link2,
+  Mail,
+  MessageSquareMore,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Square,
@@ -14,16 +21,15 @@ import {
 } from 'lucide-react';
 import { Client, PortalRequest, SystemModuleKey, UserRole } from '../types/apex';
 import {
+  CanonicalPortalRequestStatus,
   EXTERNAL_USER_ALLOWED_ROLES,
+  getPortalRequestCategoryLabel,
   isExternalClientCompany,
+  normalizePortalRequestStatus,
+  PORTAL_REQUEST_STATUS_META,
   resolveTargetCompanyForExternalRequest,
 } from '../utils/externalUserOnboarding';
 import { formatDate } from '../utils/format';
-import {
-  buildCompanyUserRegistrationLink,
-  ensurePortalToken,
-  getClientPortalToken,
-} from '../utils/portalAccess';
 import {
   DEFAULT_MODULES_BY_ROLE,
   normalizeAllowedModules,
@@ -34,6 +40,8 @@ interface ExternalUserApprovalsPanelProps {
   requests: PortalRequest[];
   clients: Client[];
   isRealMaster: boolean;
+  onStartAnalysis: (request: PortalRequest) => void;
+  onRequestComplementation: (request: PortalRequest, detalhes: string) => boolean;
   onApproveExternalUser: (opts: {
     request: PortalRequest;
     targetCompanyId: string;
@@ -41,20 +49,34 @@ interface ExternalUserApprovalsPanelProps {
     assignedModules: SystemModuleKey[];
     observacaoMaster?: string;
   }) => Promise<boolean> | boolean;
-  onBlockExternalUser: (request: PortalRequest, observacaoMaster?: string) => void;
-  onOpenCompanyRegistrationLink?: (clientId: string, token?: string) => void;
+  onRejectExternalUser: (request: PortalRequest, justificativa: string) => boolean;
+  onOpenPublicRegistrationLink?: () => void;
   onNotify: (msg: string, isOk?: boolean) => void;
 }
 
 const CLIENT_ALLOWED_MODULES = SYSTEM_MODULES.filter((m) => !m.officeOnly);
 
+const STATUS_FILTER_OPTIONS: Array<{
+  value: 'todos' | CanonicalPortalRequestStatus;
+  label: string;
+}> = [
+  { value: 'todos', label: 'Todas' },
+  { value: 'pendente', label: 'Pendente de análise' },
+  { value: 'em_analise', label: 'Em análise' },
+  { value: 'aguardando_complementacao', label: 'Aguardando dados complementares' },
+  { value: 'aprovado', label: 'Aprovada' },
+  { value: 'indeferido', label: 'Indeferida' },
+];
+
 export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProps> = ({
   requests,
   clients,
   isRealMaster,
+  onStartAnalysis,
+  onRequestComplementation,
   onApproveExternalUser,
-  onBlockExternalUser,
-  onOpenCompanyRegistrationLink,
+  onRejectExternalUser,
+  onOpenPublicRegistrationLink,
   onNotify,
 }) => {
   const externalCompanies = useMemo(
@@ -65,67 +87,108 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
     [clients],
   );
 
-  const [selectedLinkCompanyId, setSelectedLinkCompanyId] = useState<string>(
-    () => externalCompanies[0]?.id || '',
-  );
-  const [activeApproveId, setActiveApproveId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'todos' | CanonicalPortalRequestStatus>('todos');
+  const [searchTerm, setSearchTerm] = useState('');
+
+  // Inline action states
+  const [activeAction, setActiveAction] = useState<{
+    reqId: string;
+    kind: 'approve' | 'complement' | 'reject';
+  } | null>(null);
+  const [companySearch, setCompanySearch] = useState('');
   const [targetCompanyId, setTargetCompanyId] = useState<string>('');
   const [assignedRole, setAssignedRole] = useState<Exclude<UserRole, 'auditor'>>('basico');
   const [assignedModules, setAssignedModules] = useState<SystemModuleKey[]>(
     normalizeAllowedModules(DEFAULT_MODULES_BY_ROLE.basico, 'basico', true),
   );
   const [masterNote, setMasterNote] = useState('');
+  const [complementationText, setComplementationText] = useState('');
+  const [rejectReason, setRejectReason] = useState('');
   const [processing, setProcessing] = useState(false);
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
 
-  const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
-  const [blockReason, setBlockReason] = useState('');
+  const publicRegUrl = useMemo(() => {
+    const base = typeof window !== 'undefined' ? window.location.origin : '';
+    return `${base}/?portal=cadastro`;
+  }, []);
 
-  const pendingRequests = useMemo(
-    () => requests.filter((r) => r.status === 'pendente'),
-    [requests],
-  );
-  const resolvedRequests = useMemo(
-    () => requests.filter((r) => r.status !== 'pendente'),
-    [requests],
-  );
+  const statusCounts = useMemo(() => {
+    const counts: Record<'todos' | CanonicalPortalRequestStatus, number> = {
+      todos: requests.length,
+      pendente: 0,
+      em_analise: 0,
+      aguardando_complementacao: 0,
+      aprovado: 0,
+      indeferido: 0,
+    };
+    for (const r of requests) {
+      const norm = normalizePortalRequestStatus(r.status);
+      counts[norm] += 1;
+    }
+    return counts;
+  }, [requests]);
 
-  const effectiveLinkCompany = useMemo(
-    () =>
-      externalCompanies.find((c) => c.id === selectedLinkCompanyId) || externalCompanies[0] || null,
-    [externalCompanies, selectedLinkCompanyId],
-  );
+  const filteredRequests = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return [...requests]
+      .filter((r) => {
+        const norm = normalizePortalRequestStatus(r.status);
+        if (statusFilter !== 'todos' && norm !== statusFilter) return false;
+        if (!q) return true;
+        return [
+          r.protocolo,
+          r.nome,
+          r.doc,
+          r.email,
+          r.tel,
+          r.loginDesejado,
+          r.empresa,
+          r.empresaInformada,
+        ]
+          .filter(Boolean)
+          .some((val) => String(val).toLowerCase().includes(q));
+      })
+      .sort((a, b) => {
+        // Prioritize open requests first, then newest first
+        const order: Record<CanonicalPortalRequestStatus, number> = {
+          pendente: 0,
+          em_analise: 1,
+          aguardando_complementacao: 2,
+          aprovado: 3,
+          indeferido: 4,
+        };
+        const sa = order[normalizePortalRequestStatus(a.status)];
+        const sb = order[normalizePortalRequestStatus(b.status)];
+        if (sa !== sb) return sa - sb;
+        return (b.criado || '').localeCompare(a.criado || '');
+      });
+  }, [requests, statusFilter, searchTerm]);
 
-  const companyRegUrl = useMemo(() => {
-    if (!effectiveLinkCompany) return '';
-    const token =
-      getClientPortalToken(effectiveLinkCompany, requests) ||
-      effectiveLinkCompany.pt?.token ||
-      undefined;
-    return buildCompanyUserRegistrationLink(
-      window.location.origin,
-      effectiveLinkCompany.id,
-      token,
+  const filteredCompaniesForApproval = useMemo(() => {
+    const q = companySearch.trim().toLowerCase();
+    if (!q) return externalCompanies;
+    return externalCompanies.filter(
+      (c) =>
+        c.nome.toLowerCase().includes(q) ||
+        (c.codigo || '').toLowerCase().includes(q) ||
+        (c.doc || '').toLowerCase().includes(q),
     );
-  }, [effectiveLinkCompany, requests]);
+  }, [externalCompanies, companySearch]);
 
-  const handleCopyCompanyLink = async () => {
-    if (!companyRegUrl || !effectiveLinkCompany) return;
+  const handleCopyPublicLink = async () => {
     try {
-      await navigator.clipboard.writeText(companyRegUrl);
-      onNotify(
-        `Link de cadastro de usuários de ${effectiveLinkCompany.nome} copiado.`,
-        true,
-      );
+      await navigator.clipboard.writeText(publicRegUrl);
+      onNotify('Link público de solicitação de acesso ao Portal do Cliente copiado.', true);
     } catch {
-      onNotify(`Link pronto: ${companyRegUrl}`, true);
+      onNotify(`Link pronto: ${publicRegUrl}`, true);
     }
   };
 
   const openApproveForm = (req: PortalRequest) => {
-    setActiveBlockId(null);
-    setActiveApproveId(req.id);
+    setActiveAction({ reqId: req.id, kind: 'approve' });
+    setCompanySearch('');
     const matchedCompany = resolveTargetCompanyForExternalRequest(req, clients);
-    setTargetCompanyId(matchedCompany?.id || externalCompanies[0]?.id || '');
+    setTargetCompanyId(matchedCompany?.id || '');
     const initialRole: Exclude<UserRole, 'auditor'> = req.papelSugerido || 'basico';
     setAssignedRole(initialRole);
     const initialBase =
@@ -156,7 +219,7 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
 
   const handleConfirmApprove = async (req: PortalRequest) => {
     if (!targetCompanyId) {
-      onNotify('Selecione a empresa cliente para vincular este usuário externo.');
+      onNotify('Pesquise e selecione a empresa cadastrada no APEX para vincular este usuário.');
       return;
     }
     setProcessing(true);
@@ -169,21 +232,29 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
         observacaoMaster: masterNote,
       });
       if (ok) {
-        setActiveApproveId(null);
+        setActiveAction(null);
         setMasterNote('');
+        setCompanySearch('');
       }
     } finally {
       setProcessing(false);
     }
   };
 
-  const handleConfirmBlock = (req: PortalRequest) => {
-    onBlockExternalUser(
-      req,
-      blockReason.trim() || 'Solicitação recusada pelo Auditor Master.',
-    );
-    setActiveBlockId(null);
-    setBlockReason('');
+  const handleConfirmComplementation = (req: PortalRequest) => {
+    const ok = onRequestComplementation(req, complementationText);
+    if (ok) {
+      setActiveAction(null);
+      setComplementationText('');
+    }
+  };
+
+  const handleConfirmReject = (req: PortalRequest) => {
+    const ok = onRejectExternalUser(req, rejectReason);
+    if (ok) {
+      setActiveAction(null);
+      setRejectReason('');
+    }
   };
 
   if (!isRealMaster) {
@@ -194,8 +265,9 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
           Liberação exclusiva do Auditor Master (sessão real)
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-          Somente o Auditor Master autenticado em sessão real pode aprovar usuários externos
-          cadastrados pelo link do Portal do Cliente e vinculá-los à empresa solicitante.
+          Somente o Auditor Master autenticado em sessão real pode analisar, solicitar dados
+          complementares, aprovar e vincular empresas ou indeferir solicitações de acesso ao Portal
+          do Cliente.
         </p>
       </div>
     );
@@ -203,113 +275,146 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
 
   return (
     <div className="space-y-4" data-testid="external-user-approvals-panel">
-      {/* Quick company registration link generator */}
-      <div className="rounded-xl border border-teal-200 dark:border-teal-500/30 bg-white dark:bg-[#0F1A2E] p-4 space-y-3">
+      {/* Public Client Portal registration link */}
+      <div className="rounded-xl border border-[#D4A437]/40 bg-white dark:bg-[#0F1A2E] p-4 space-y-2.5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
-              <Link2 className="h-3.5 w-3.5" />
-              <span>Link do Portal para a empresa cadastrar seus usuários externos</span>
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F40] dark:text-[#E5BD59] flex items-center gap-1.5">
+              <Link2 className="h-3.5 w-3.5 text-[#D4A437]" />
+              <span>Link público de solicitação de acesso — Portal do Cliente</span>
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Envie o link da empresa cliente. Cada usuário cadastrado pela empresa aparecerá abaixo
-              para sua liberação exclusiva e vínculo automático à empresa solicitante.
-            </p>
-          </div>
-        </div>
-
-        {externalCompanies.length === 0 ? (
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Cadastre primeiro uma empresa cliente em <strong>Clientes</strong> para gerar o link de
-            cadastro de usuários externos.
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-center">
-            <div className="lg:col-span-4">
-              <select
-                aria-label="Selecionar empresa cliente para gerar link"
-                data-testid="external-link-company-select"
-                value={effectiveLinkCompany?.id || ''}
-                onChange={(e) => setSelectedLinkCompanyId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs font-bold"
-              >
-                {externalCompanies.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.codigo ? `${c.codigo} · ` : ''}
-                    {c.nome}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="lg:col-span-5">
-              <input
-                type="text"
-                readOnly
-                aria-label="Link de cadastro de usuário externo da empresa"
-                data-testid="external-company-reg-url"
-                value={companyRegUrl}
-                onFocus={(e) => e.currentTarget.select()}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-[11px] font-mono"
-              />
-            </div>
-            <div className="lg:col-span-3 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="btn-copy-company-reg-link"
-                onClick={() => void handleCopyCompanyLink()}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 py-2 text-xs font-extrabold transition cursor-pointer whitespace-nowrap"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copiar link</span>
-              </button>
-              {onOpenCompanyRegistrationLink && effectiveLinkCompany && (
-                <button
-                  type="button"
-                  data-testid="btn-open-company-reg-link"
-                  onClick={() =>
-                    onOpenCompanyRegistrationLink(
-                      effectiveLinkCompany.id,
-                      getClientPortalToken(effectiveLinkCompany, requests) ||
-                        effectiveLinkCompany.pt?.token,
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-2 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Abrir</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Pending external user requests */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1A2E] overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
-              Usuários externos aguardando liberação ({pendingRequests.length})
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Cada usuário cadastrado via link do Portal do Cliente só entra no sistema após sua
-              aprovação e vínculo à empresa solicitante.
+              O formulário público não expõe empresas cadastradas no APEX. O solicitante informa
+              livremente o nome da empresa como referência e o pedido chega automaticamente aqui para
+              análise e vínculo exclusivo pelo Auditor Master.
             </p>
           </div>
           <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-teal-700 dark:text-teal-300">
             <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Liberação exclusiva: Auditor Master</span>
+            <span>Decisão exclusiva: Auditor Master</span>
           </div>
         </div>
 
-        {pendingRequests.length === 0 ? (
-          <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            Nenhum usuário externo aguardando liberação no momento.
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <input
+            type="text"
+            readOnly
+            aria-label="Link público de solicitação de acesso ao Portal do Cliente"
+            data-testid="external-public-reg-url"
+            value={publicRegUrl}
+            onFocus={(e) => e.currentTarget.select()}
+            className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-[11px] font-mono"
+          />
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="btn-copy-public-reg-link"
+              onClick={() => void handleCopyPublicLink()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0B1F40] hover:bg-[#132E5B] text-white px-3 py-2 text-xs font-extrabold transition cursor-pointer whitespace-nowrap"
+            >
+              <Copy className="h-3.5 w-3.5 text-[#D4A437]" />
+              <span>Copiar link</span>
+            </button>
+            {onOpenPublicRegistrationLink && (
+              <button
+                type="button"
+                data-testid="btn-open-public-reg-link"
+                onClick={onOpenPublicRegistrationLink}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-2 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Abrir formulário</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Filter & Search bar across all 5 statuses */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1A2E] overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                Fila de Liberações Externas ({filteredRequests.length})
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Solicitações de Cadastro de Usuário – Portal do Cliente com controle completo de
+                análise, complementação, aprovação com vínculo empresarial e indeferimento auditado.
+              </p>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                data-testid="external-requests-search"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar nome, CPF, protocolo, empresa..."
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 pl-8 pr-3 py-1.5 text-xs"
+              />
+            </div>
+          </div>
+
+          {/* 5-status filter tabs */}
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar por status">
+            {STATUS_FILTER_OPTIONS.map((opt) => {
+              const active = statusFilter === opt.value;
+              const count = statusCounts[opt.value];
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-testid={`external-filter-${opt.value}`}
+                  onClick={() => setStatusFilter(opt.value)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer ${
+                    active
+                      ? 'border-[#0B1F40] bg-[#0B1F40] text-white dark:border-[#D4A437] dark:bg-[#D4A437] dark:text-[#1A1305]'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-slate-300'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  <span className="font-mono text-[10px] opacity-80">({count})</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {filteredRequests.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            Nenhuma solicitação encontrada para os filtros selecionados.
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {pendingRequests.map((req) => {
-              const matchedCompany = resolveTargetCompanyForExternalRequest(req, clients);
+            {filteredRequests.map((req) => {
+              const normStatus = normalizePortalRequestStatus(req.status);
+              const meta = PORTAL_REQUEST_STATUS_META[normStatus];
+              const categoryLabel = getPortalRequestCategoryLabel(req);
+              const linkedCompany = req.cli ? clients.find((c) => c.id === req.cli) : null;
+              const isOpen =
+                normStatus === 'pendente' ||
+                normStatus === 'em_analise' ||
+                normStatus === 'aguardando_complementacao';
+              const isApproveOpen =
+                activeAction?.reqId === req.id && activeAction.kind === 'approve';
+              const isComplementOpen =
+                activeAction?.reqId === req.id && activeAction.kind === 'complement';
+              const isRejectOpen =
+                activeAction?.reqId === req.id && activeAction.kind === 'reject';
+              const historyItems = req.historicoEventos || [];
+              const deliveryItems = req.notificacoesEntrega || [];
+              const isHistoryExpanded = expandedHistoryId === req.id;
+
+              const statusBadgeClasses =
+                normStatus === 'aprovado'
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200'
+                  : normStatus === 'indeferido'
+                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-200'
+                    : normStatus === 'em_analise'
+                      ? 'bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200'
+                      : 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200';
+
               return (
                 <div
                   key={req.id}
@@ -317,19 +422,39 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                   className="p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
+                    <div className="space-y-1.5 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span
+                          data-testid={`external-req-category-${req.id}`}
+                          className="rounded-md bg-[#0B1F40]/10 dark:bg-[#D4A437]/20 text-[#0B1F40] dark:text-[#E5BD59] px-2 py-0.5 text-[10.5px] font-extrabold"
+                        >
+                          {categoryLabel}
+                        </span>
+                        <span
+                          data-testid={`external-req-status-${req.id}`}
+                          className={`rounded-md px-2 py-0.5 text-[10.5px] font-extrabold ${statusBadgeClasses}`}
+                        >
+                          {meta.label}
+                        </span>
                         {req.protocolo && (
-                          <span className="font-mono font-extrabold text-amber-700 dark:text-amber-300">
+                          <span className="font-mono font-extrabold text-slate-700 dark:text-slate-200">
                             {req.protocolo}
                           </span>
                         )}
-                        <span className="font-bold text-slate-900 dark:text-white">
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+                        <span className="font-extrabold text-slate-900 dark:text-white text-sm">
                           {req.nome}
                         </span>
                         {req.loginDesejado && (
                           <span className="font-mono text-[11px] text-teal-700 dark:text-teal-300">
-                            login: {req.loginDesejado}
+                            usuário: {req.loginDesejado}
+                          </span>
+                        )}
+                        {req.approvedUserCode && (
+                          <span className="font-mono text-[11px] text-slate-500">
+                            · {req.approvedUserCode}
                           </span>
                         )}
                         {req.cargo && (
@@ -339,77 +464,277 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300">
                         <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-100">
-                          <Building2 className="h-3 w-3 text-teal-600 dark:text-teal-400" />
-                          Empresa solicitante: {matchedCompany?.nome || req.empresa}
-                          {req.empresaOrigemLinkId && (
-                            <span className="text-teal-700 dark:text-teal-300 font-semibold">
-                              (via link oficial do portal)
-                            </span>
-                          )}
+                          <Building2 className="h-3.5 w-3.5 text-[#D4A437]" />
+                          Empresa informada (referência):{' '}
+                          <span className="underline decoration-dotted">
+                            {req.empresaInformada || req.empresa}
+                          </span>
                         </span>
-                        <span>Solicitado em {formatDate(req.criado)}</span>
+                        {linkedCompany && (
+                          <span className="inline-flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Vínculo oficial APEX: {linkedCompany.nome}
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        {req.doc && <span>CPF: {req.doc}</span>}
-                        {req.email && <span>E-mail: {req.email}</span>}
-                        {req.tel && <span>Celular: {req.tel}</span>}
+                        {req.doc && <span>CPF: <strong className="font-mono">{req.doc}</strong></span>}
+                        {req.tel && <span>Celular: <strong className="font-mono">{req.tel}</strong></span>}
+                        {req.email && <span>E-mail: <strong>{req.email}</strong></span>}
+                        <span>Solicitado em {formatDate(req.criado)}</span>
+                        {req.por && (
+                          <span>
+                            Última ação: <strong>{req.por}</strong> ({formatDate(req.em || req.criado)})
+                          </span>
+                        )}
                       </div>
+
+                      {/* Complementation note or Rejection justification */}
+                      {normStatus === 'aguardando_complementacao' && req.solicitacaoComplementacao && (
+                        <div className="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-2 text-[11px] text-amber-950 dark:text-amber-100">
+                          <strong>Dados complementares solicitados:</strong> {req.solicitacaoComplementacao}
+                        </div>
+                      )}
+                      {normStatus === 'indeferido' && (req.motivoIndeferimento || req.observacaoMaster) && (
+                        <div className="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 px-3 py-2 text-[11px] text-rose-900 dark:text-rose-200">
+                          <strong>Justificativa do indeferimento:</strong>{' '}
+                          {req.motivoIndeferimento || req.observacaoMaster}
+                        </div>
+                      )}
+
+                      {/* Honest delivery logs */}
+                      {deliveryItems.length > 0 && (
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/40 px-3 py-2 text-[11px] space-y-1">
+                          <div className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                            <Mail className="h-3 w-3 text-[#D4A437]" />
+                            <span>Registro de notificações de aprovação</span>
+                          </div>
+                          {deliveryItems.map((d) => (
+                            <div
+                              key={d.id}
+                              data-testid={`delivery-log-${d.canal}-${req.id}`}
+                              className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300"
+                            >
+                              <span className="font-mono uppercase font-bold">{d.canal}</span>
+                              <span className="font-mono">{d.destinoMascarado}</span>
+                              <span
+                                className={`font-bold ${
+                                  d.status === 'sent'
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : d.status === 'provider_unconfigured'
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : 'text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {d.status === 'sent'
+                                  ? 'Enviado'
+                                  : d.status === 'provider_unconfigured'
+                                    ? 'Provedor não configurado'
+                                    : 'Falha no envio'}
+                              </span>
+                              {d.detalhe && <span className="opacity-80">— {d.detalhe}</span>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        data-testid={`btn-review-external-user-${req.id}`}
-                        onClick={() => openApproveForm(req)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 py-1.5 text-xs font-extrabold transition cursor-pointer"
-                      >
-                        <UserCheck className="h-3.5 w-3.5" />
-                        <span>Liberar e vincular</span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`btn-block-external-user-${req.id}`}
-                        onClick={() => {
-                          setActiveApproveId(null);
-                          setActiveBlockId(req.id);
-                          setBlockReason('');
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-200 hover:bg-rose-100 px-3 py-1.5 text-xs font-bold transition cursor-pointer"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        <span>Recusar</span>
-                      </button>
+                    {/* Master action buttons */}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {isOpen && normStatus !== 'em_analise' && (
+                        <button
+                          type="button"
+                          data-testid={`btn-start-analysis-${req.id}`}
+                          onClick={() => onStartAnalysis(req)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 dark:border-sky-500/40 bg-sky-50 dark:bg-sky-500/10 text-sky-800 dark:text-sky-200 hover:bg-sky-100 px-2.5 py-1.5 text-xs font-bold transition cursor-pointer"
+                        >
+                          <FileSearch className="h-3.5 w-3.5" />
+                          <span>Em análise</span>
+                        </button>
+                      )}
+                      {isOpen && (
+                        <button
+                          type="button"
+                          data-testid={`btn-request-complement-${req.id}`}
+                          onClick={() => {
+                            setActiveAction({ reqId: req.id, kind: 'complement' });
+                            setComplementationText(req.solicitacaoComplementacao || '');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 text-amber-900 dark:text-amber-200 hover:bg-amber-100 px-2.5 py-1.5 text-xs font-bold transition cursor-pointer"
+                        >
+                          <MessageSquareMore className="h-3.5 w-3.5" />
+                          <span>Solicitar dados</span>
+                        </button>
+                      )}
+                      {isOpen && (
+                        <button
+                          type="button"
+                          data-testid={`btn-review-external-user-${req.id}`}
+                          onClick={() => openApproveForm(req)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 py-1.5 text-xs font-extrabold transition cursor-pointer"
+                        >
+                          <UserCheck className="h-3.5 w-3.5" />
+                          <span>Aprovar e vincular</span>
+                        </button>
+                      )}
+                      {isOpen && (
+                        <button
+                          type="button"
+                          data-testid={`btn-block-external-user-${req.id}`}
+                          onClick={() => {
+                            setActiveAction({ reqId: req.id, kind: 'reject' });
+                            setRejectReason('');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-200 hover:bg-rose-100 px-2.5 py-1.5 text-xs font-bold transition cursor-pointer"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>Indeferir</span>
+                        </button>
+                      )}
+                      {historyItems.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid={`btn-history-external-user-${req.id}`}
+                          onClick={() =>
+                            setExpandedHistoryId(isHistoryExpanded ? null : req.id)
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <History className="h-3.5 w-3.5" />
+                          <span>Histórico ({historyItems.length})</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {activeApproveId === req.id && (
-                    <div className="rounded-xl border border-teal-200 dark:border-teal-500/30 bg-teal-50/50 dark:bg-teal-500/5 p-4 space-y-3">
+                  {/* Audit history timeline */}
+                  {isHistoryExpanded && historyItems.length > 0 && (
+                    <div
+                      data-testid={`external-req-history-${req.id}`}
+                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-2"
+                    >
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                        <Clock className="h-3.5 w-3.5" />
+                        <span>Histórico completo da solicitação</span>
+                      </div>
+                      <ul className="space-y-1.5 text-[11px]">
+                        {historyItems.map((ev) => (
+                          <li
+                            key={ev.id}
+                            className="flex flex-wrap items-baseline justify-between gap-2 border-l-2 border-[#D4A437] pl-2.5 py-0.5"
+                          >
+                            <span className="text-slate-700 dark:text-slate-200">
+                              <strong>{ev.ator}:</strong> {ev.descricao}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-500">
+                              {new Date(ev.emIso).toLocaleString('pt-BR')}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Inline panel: Request complementary data */}
+                  {isComplementOpen && (
+                    <div
+                      data-testid={`complement-panel-${req.id}`}
+                      className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/60 dark:bg-amber-500/5 p-4 space-y-3"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-950 dark:text-amber-100">
+                        <AlertTriangle className="h-4 w-4 text-amber-600" />
+                        <span>Solicitar dados complementares ao requerente</span>
+                      </div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                        Descreva exatamente quais dados precisam ser corrigidos ou complementados *
+                        <textarea
+                          rows={3}
+                          data-testid="complement-request-textarea"
+                          value={complementationText}
+                          onChange={(e) => setComplementationText(e.target.value)}
+                          placeholder="Ex.: Informe a razão social completa da empresa e confirme seu e-mail corporativo."
+                          className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-normal"
+                        />
+                      </label>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        O solicitante poderá atualizar a mesma solicitação usando o protocolo{' '}
+                        <strong className="font-mono">{req.protocolo}</strong> e o CPF, sem gerar
+                        duplicidade.
+                      </p>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveAction(null)}
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="btn-confirm-request-complement"
+                          onClick={() => handleConfirmComplementation(req)}
+                          className="rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-4 py-1.5 text-xs font-extrabold cursor-pointer"
+                        >
+                          Enviar para complementação
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline panel: Approve & bind to registered APEX company */}
+                  {isApproveOpen && (
+                    <div
+                      data-testid={`approve-panel-${req.id}`}
+                      className="rounded-xl border border-teal-200 dark:border-teal-500/30 bg-teal-50/50 dark:bg-teal-500/5 p-4 space-y-3"
+                    >
                       <div className="text-xs font-extrabold text-slate-900 dark:text-white">
-                        Confirmar vínculo empresarial e permissões do usuário externo
+                        Aprovar solicitação, vincular à empresa cadastrada no APEX e liberar acesso
+                      </div>
+
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/70 p-3 space-y-2">
+                        <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          Empresa informada pelo solicitante (referência):{' '}
+                          <strong className="text-slate-900 dark:text-white">
+                            {req.empresaInformada || req.empresa}
+                          </strong>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                            Pesquisar empresa cadastrada no APEX
+                            <input
+                              type="text"
+                              data-testid="approve-external-company-search"
+                              value={companySearch}
+                              onChange={(e) => setCompanySearch(e.target.value)}
+                              placeholder="Filtrar por razão social, código ou CNPJ..."
+                              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-normal"
+                            />
+                          </label>
+                          <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                            Empresa cliente vinculada (obrigatório) *
+                            <select
+                              data-testid="approve-external-company-select"
+                              value={targetCompanyId}
+                              onChange={(e) => setTargetCompanyId(e.target.value)}
+                              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-bold"
+                            >
+                              <option value="">Selecione a empresa cadastrada no APEX...</option>
+                              {filteredCompaniesForApproval.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.codigo ? `${c.codigo} · ` : ''}
+                                  {c.nome}
+                                  {c.doc ? ` (${c.doc})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                          Empresa cliente vinculada *
-                          <select
-                            data-testid="approve-external-company-select"
-                            value={targetCompanyId}
-                            onChange={(e) => setTargetCompanyId(e.target.value)}
-                            className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-bold"
-                          >
-                            <option value="">Selecione a empresa solicitante...</option>
-                            {externalCompanies.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.codigo ? `${c.codigo} · ` : ''}
-                                {c.nome}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-
                         <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
                           Perfil de acesso na empresa *
                           <select
@@ -426,6 +751,17 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                               </option>
                             ))}
                           </select>
+                        </label>
+
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          Observação de auditoria (opcional)
+                          <input
+                            type="text"
+                            value={masterNote}
+                            onChange={(e) => setMasterNote(e.target.value)}
+                            placeholder="Ex.: Vínculo validado com o representante legal"
+                            className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-normal"
+                          />
                         </label>
                       </div>
 
@@ -459,21 +795,18 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                         </div>
                       </div>
 
-                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                        Observação de auditoria (opcional)
-                        <input
-                          type="text"
-                          value={masterNote}
-                          onChange={(e) => setMasterNote(e.target.value)}
-                          placeholder="Ex.: Liberação confirmada com o sócio administrador da empresa"
-                          className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-normal"
-                        />
-                      </label>
+                      <div className="rounded-lg border border-teal-200 dark:border-teal-500/30 bg-white/80 dark:bg-slate-900/60 px-3 py-2 text-[11px] text-slate-700 dark:text-slate-300">
+                        <strong>Segurança automática de primeiro acesso:</strong> ao aprovar, o
+                        sistema criará o acesso vinculado exclusivamente à empresa escolhida,
+                        provisionará a senha inicial padrão (<span className="font-mono font-bold">123456</span>)
+                        armazenada com hash criptográfico e exigirá confirmação de identidade (SMS ou
+                        e-mail) e criação obrigatória de nova senha pessoal no primeiro login.
+                      </div>
 
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setActiveApproveId(null)}
+                          onClick={() => setActiveAction(null)}
                           className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
                         >
                           Cancelar
@@ -487,39 +820,45 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           <span>
-                            {processing ? 'Liberando...' : 'Confirmar liberação e vincular'}
+                            {processing ? 'Aprovando e vinculando...' : 'Aprovar e vincular empresa'}
                           </span>
                         </button>
                       </div>
                     </div>
                   )}
 
-                  {activeBlockId === req.id && (
-                    <div className="rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/50 dark:bg-rose-500/5 p-3.5 space-y-2.5">
+                  {/* Inline panel: Reject with mandatory justification */}
+                  {isRejectOpen && (
+                    <div
+                      data-testid={`reject-panel-${req.id}`}
+                      className="rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/50 dark:bg-rose-500/5 p-4 space-y-3"
+                    >
                       <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-                        Motivo da recusa / bloqueio
-                        <input
-                          type="text"
-                          value={blockReason}
-                          onChange={(e) => setBlockReason(e.target.value)}
-                          placeholder="Ex.: Pessoa não autorizada pela administração da empresa"
-                          className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-normal"
+                        Justificativa obrigatória do indeferimento *
+                        <textarea
+                          rows={2}
+                          data-testid="reject-external-reason-textarea"
+                          value={rejectReason}
+                          onChange={(e) => setRejectReason(e.target.value)}
+                          placeholder="Informe o motivo do indeferimento (mínimo 5 caracteres)..."
+                          className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-normal"
                         />
                       </label>
                       <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setActiveBlockId(null)}
+                          onClick={() => setActiveAction(null)}
                           className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
                         >
                           Cancelar
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleConfirmBlock(req)}
+                          data-testid="btn-confirm-reject-external-user"
+                          onClick={() => handleConfirmReject(req)}
                           className="rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-4 py-1.5 text-xs font-extrabold transition cursor-pointer"
                         >
-                          Confirmar recusa
+                          Confirmar indeferimento
                         </button>
                       </div>
                     </div>
@@ -530,71 +869,6 @@ export const ExternalUserApprovalsPanel: React.FC<ExternalUserApprovalsPanelProp
           </div>
         )}
       </div>
-
-      {/* Resolved history */}
-      {resolvedRequests.length > 0 && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1A2E] overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-              Histórico de usuários externos analisados ({resolvedRequests.length})
-            </h3>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="py-2 px-4">Usuário / Login</th>
-                  <th className="py-2 px-3">Empresa vinculada</th>
-                  <th className="py-2 px-3">Decisão</th>
-                  <th className="py-2 px-3">Auditor Master</th>
-                  <th className="py-2 px-3">Data</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {resolvedRequests.map((req) => {
-                  const linked = req.cli ? clients.find((c) => c.id === req.cli) : null;
-                  return (
-                    <tr key={req.id}>
-                      <td className="py-2.5 px-4">
-                        <div className="font-bold text-slate-900 dark:text-white">{req.nome}</div>
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          {req.approvedUserCode ? `${req.approvedUserCode} · ` : ''}
-                          {req.loginDesejado || req.email || '—'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-200">
-                        {linked?.nome || req.empresa}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`font-bold ${
-                            req.status === 'aprovado'
-                              ? 'text-teal-700 dark:text-teal-300'
-                              : 'text-rose-700 dark:text-rose-300'
-                          }`}
-                        >
-                          {req.status === 'aprovado' ? 'Liberado e vinculado' : 'Bloqueado / Recusado'}
-                        </span>
-                        {req.observacaoMaster && (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {req.observacaoMaster}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">
-                        {req.por || 'Auditor Master'}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {formatDate(req.em || req.criado)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

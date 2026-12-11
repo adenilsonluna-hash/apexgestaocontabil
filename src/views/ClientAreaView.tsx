@@ -1531,6 +1531,9 @@ export function ClientAreaView({
           client={client}
           state={isolatedClientState}
           onNavigateTab={(tab) => setSubTab(tab)}
+          onUpdateState={onUpdateState}
+          onPreviewFile={onPreviewFile}
+          onNotify={onNotify}
         />
       )}
 

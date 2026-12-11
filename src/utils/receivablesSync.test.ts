@@ -312,17 +312,13 @@ test('external client payments automatically sync into APEX Livro Caixa and clea
   assert.equal(manualCountAfter, manualCountBefore, 'Manual bookkeeping entries must never be removed');
 });
 
-test('APEX receivables mirror automatically to each client company Contas a Pagar and sync settlements + baixadoPor bidirectionally', async () => {
+test('APEX receivables NEVER auto-create Contas a Pagar or Livro Caixa in external client companies', async () => {
   const {
     propagatePortalBillSettlementToLedger,
     SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX,
-    SYNCED_LEDGER_PORTAL_BILL_PREFIX,
   } = await import('./receivablesSync');
-  const {
-    buildCompanyFinancialSnapshot,
-    reverseBillSettlementWithSync,
-    settleBillWithSync,
-  } = await import('./unifiedFinancialEngine');
+  const { buildCompanyFinancialSnapshot, createBillWithIntercompanySync, settleBillWithSync } =
+    await import('./unifiedFinancialEngine');
   const { buildReceiptDocumentData } = await import('./pdfReceipt');
 
   const base = createSeededState();
@@ -346,35 +342,56 @@ test('APEX receivables mirror automatically to each client company Contas a Paga
     formaPagamento: 'Pix',
   });
 
-  // 1. Sync creates APEX receivable in state.l AND mirrors it as Beta's Contas a Pagar (cli-ap-apex-*)
+  // 1. Sync creates APEX's own receivable in state.l, but MUST NOT auto-create any bill or cash entry in Beta Tecnologia
   const hydrated = applyFinancialIntegrationToState(base, '2026-12-07');
   const apexRec = hydrated.l.find(
     (e) => e.tipo === 'r' && e.cli === 'cli-beta-sync' && e.mid === 'ctr-beta-1',
   );
   assert.ok(apexRec, 'Contract must generate APEX receivable');
 
-  const clientPayableId = `${SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX}${apexRec.id}`;
-  const apexPortalRecId = `${SYNCED_LEDGER_PORTAL_BILL_PREFIX}${apexRec.id}`;
-  const clientPayable = (hydrated.clientFinancialBills || []).find((b) => b.id === clientPayableId);
-  assert.ok(clientPayable, 'APEX receivable must appear automatically in client Contas a Pagar');
-  assert.equal(clientPayable.cli, 'cli-beta-sync');
-  assert.equal(clientPayable.tipo, 'pagar');
-  assert.equal(clientPayable.valor, 1500);
-  assert.equal(clientPayable.linkedBillId, apexPortalRecId);
+  const mirroredPayableId = `${SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX}${apexRec.id}`;
+  const mirroredPayable = (hydrated.clientFinancialBills || []).find(
+    (b) => b.id === mirroredPayableId || b.cli === 'cli-beta-sync',
+  );
+  assert.equal(
+    mirroredPayable,
+    undefined,
+    'APEX receivables must never automatically create Contas a Pagar in another company',
+  );
+  assert.equal(
+    (hydrated.bookkeepingEntries || []).some((e) => e.cli === 'cli-beta-sync'),
+    false,
+    'APEX receivables must never automatically create Livro Caixa entries in another company',
+  );
 
-  // Client snapshot sees R$ 1.500,00 in Contas a Pagar (Saídas Previstas) without double-counting
+  // Beta snapshot starts strictly at zero until Beta creates its own payable
   const snapBefore = buildCompanyFinancialSnapshot(hydrated, 'cli-beta-sync', { month: '2026-12' }, '2026-12-07');
-  assert.equal(snapBefore.totalContasPagar, 1500);
-  assert.equal(snapBefore.saidasPrevistas, 1500);
+  assert.equal(snapBefore.totalContasPagar, 0);
+  assert.equal(snapBefore.saidasPrevistas, 0);
   assert.equal(snapBefore.saidasRealizadas, 0);
 
   // Strictly idempotent on repeated sync
   const reSynced = applyFinancialIntegrationToState(hydrated, '2026-12-07');
   assert.equal(reSynced, hydrated);
 
-  // 2. Client settles R$ 500,00 partially as "João Beta (USR-0005)"
-  const partialRes = settleBillWithSync(hydrated, {
-    billId: clientPayableId,
+  // 2. Beta independently creates and settles its own payable without touching APEX's state.l
+  const betaBillRes = createBillWithIntercompanySync(hydrated, {
+    cli: 'cli-beta-sync',
+    tipo: 'pagar',
+    categoria: 'Honorários Contábeis',
+    descricao: 'Honorários Contábeis Dezembro',
+    contraparte: 'APEX Inteligência Empresarial',
+    valor: 1500,
+    vencimento: '2026-12-15',
+    refToday: '2026-12-07',
+  });
+  assert.equal(betaBillRes.ok, true);
+  if (!betaBillRes.ok) return;
+
+  const stateWithBetaBill = { ...hydrated, clientFinancialBills: betaBillRes.nextBills };
+  const settleRes = settleBillWithSync(stateWithBetaBill, {
+    billId: betaBillRes.primaryBill.id,
+    expectedClientId: 'cli-beta-sync',
     amount: 500,
     settledDate: '2026-12-07',
     forma: 'Pix',
@@ -384,123 +401,28 @@ test('APEX receivables mirror automatically to each client company Contas a Paga
     baixadoEmIso: '2026-12-07T14:00:00.000Z',
     refToday: '2026-12-07',
   });
-  assert.equal(partialRes.ok, true);
-  if (!partialRes.ok) return;
+  assert.equal(settleRes.ok, true);
+  if (!settleRes.ok) return;
 
-  const ledgerAfterPartial = propagatePortalBillSettlementToLedger(
-    hydrated.l,
-    clientPayable,
+  // Attempting to propagate an external client's bill settlement to APEX ledger must be a no-op
+  const ledgerAfterAttempt = propagatePortalBillSettlementToLedger(
+    stateWithBetaBill.l,
+    settleRes.updatedBill,
     '2026-12-07',
-    {
-      amount: 500,
-      forma: 'Pix',
-      receiptNumber: 'REC-0001/2026',
-      baixadoPor: 'João Beta (USR-0005)',
-      baixadoEmIso: '2026-12-07T14:00:00.000Z',
-    },
+    { amount: 500, forma: 'Pix', baixadoPor: 'João Beta (USR-0005)' },
   );
-  const stateAfterPartial = applyFinancialIntegrationToState(
-    {
-      ...hydrated,
-      clientFinancialBills: partialRes.nextBills,
-      bookkeepingEntries: partialRes.nextBookkeepingEntries,
-      l: ledgerAfterPartial,
-    },
-    '2026-12-07',
-  );
+  assert.equal(ledgerAfterAttempt, stateWithBetaBill.l);
 
-  const recAfterPartial = stateAfterPartial.l.find((e) => e.id === apexRec.id)!;
-  assert.equal(recAfterPartial.pago, null, 'Partial payment must keep APEX receivable open');
-  assert.equal(recAfterPartial.baixas?.length, 1);
-  assert.equal(recAfterPartial.baixas?.[0].valor, 500);
-  assert.equal(recAfterPartial.baixas?.[0].baixadoPor, 'João Beta (USR-0005)');
-  assert.equal(recAfterPartial.baixadoPor, 'João Beta (USR-0005)');
+  const recAfter = ledgerAfterAttempt.find((e) => e.id === apexRec.id)!;
+  assert.equal(recAfter.pago, null, 'External client payment must never auto-settle APEX receivable');
 
-  // Client snapshot: R$ 500 realized, R$ 1000 remaining predicted (no double counting!)
-  const snapPartial = buildCompanyFinancialSnapshot(stateAfterPartial, 'cli-beta-sync', { month: '2026-12' }, '2026-12-07');
-  assert.equal(snapPartial.saidasRealizadas, 500);
-  assert.equal(snapPartial.saidasPrevistas, 1000);
-  assert.equal(snapPartial.totalPago, 500);
-
-  // Receipt PDF text includes Baixado por
   const receiptData = buildReceiptDocumentData(
-    recAfterPartial,
-    stateAfterPartial.c.find((c) => c.id === 'cli-beta-sync'),
-    stateAfterPartial.config.prest,
+    { ...apexRec, baixadoPor: 'João Beta (USR-0005)' },
+    hydrated.c.find((c) => c.id === 'cli-beta-sync'),
+    hydrated.config.prest,
     'REC-0001/2026',
     { amount: 500, remainingAfter: 1000, settledBy: 'João Beta (USR-0005)' },
   );
   assert.ok(receiptData.observationText.includes('Baixado por: João Beta (USR-0005)'));
-
-  // 3. Client settles remaining R$ 1.000,00 as "Maria Financeiro (USR-0006)"
-  const updatedPayable = (stateAfterPartial.clientFinancialBills || []).find((b) => b.id === clientPayableId)!;
-  const fullRes = settleBillWithSync(stateAfterPartial, {
-    billId: clientPayableId,
-    amount: 1000,
-    settledDate: '2026-12-08',
-    forma: 'Transferência',
-    syncCashFlow: true,
-    reciboNumero: 'REC-0002/2026',
-    baixadoPor: 'Maria Financeiro (USR-0006)',
-    baixadoEmIso: '2026-12-08T09:30:00.000Z',
-    refToday: '2026-12-08',
-  });
-  assert.equal(fullRes.ok, true);
-  if (!fullRes.ok) return;
-
-  const ledgerAfterFull = propagatePortalBillSettlementToLedger(
-    stateAfterPartial.l,
-    updatedPayable,
-    '2026-12-08',
-    {
-      amount: 1000,
-      forma: 'Transferência',
-      receiptNumber: 'REC-0002/2026',
-      baixadoPor: 'Maria Financeiro (USR-0006)',
-      baixadoEmIso: '2026-12-08T09:30:00.000Z',
-    },
-  );
-  const stateAfterFull = applyFinancialIntegrationToState(
-    {
-      ...stateAfterPartial,
-      clientFinancialBills: fullRes.nextBills,
-      bookkeepingEntries: fullRes.nextBookkeepingEntries,
-      l: ledgerAfterFull,
-    },
-    '2026-12-08',
-  );
-
-  const recAfterFull = stateAfterFull.l.find((e) => e.id === apexRec.id)!;
-  assert.equal(recAfterFull.pago, '2026-12-08');
-  assert.equal(recAfterFull.baixadoPor, 'Maria Financeiro (USR-0006)');
-  const betaCashEntries = (stateAfterFull.bookkeepingEntries || []).filter(
-    (e) => e.cli === 'cli-beta-sync' && e.tipo === 'saida',
-  );
-  assert.equal(
-    betaCashEntries.reduce((s, e) => s + e.valor, 0),
-    1500,
-    'Beta cash flow must sum exactly R$ 1.500 without duplicate mirrored entries',
-  );
-
-  // 4. Reversing settlement reopens both client payable and APEX receivable cleanly
-  const revRes = reverseBillSettlementWithSync(stateAfterFull, {
-    billId: clientPayableId,
-    refToday: '2026-12-08',
-  });
-  assert.equal(revRes.ok, true);
-  if (!revRes.ok) return;
-  const ledgerAfterRev = propagatePortalBillSettlementToLedger(stateAfterFull.l, updatedPayable, null);
-  const stateAfterRev = applyFinancialIntegrationToState(
-    {
-      ...stateAfterFull,
-      clientFinancialBills: revRes.nextBills,
-      bookkeepingEntries: revRes.nextBookkeepingEntries,
-      l: ledgerAfterRev,
-    },
-    '2026-12-08',
-  );
-  const recAfterRev = stateAfterRev.l.find((e) => e.id === apexRec.id)!;
-  assert.equal(recAfterRev.pago, null);
-  assert.equal(recAfterRev.baixadoPor, undefined);
 });
 

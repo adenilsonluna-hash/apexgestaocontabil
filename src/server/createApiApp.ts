@@ -4,6 +4,21 @@ import path from 'node:path';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 import {
+  checkFirstAccessResendCooldown,
+  createFirstAccessChallenge,
+  dispatchAccessApprovedNotifications,
+  dispatchFirstAccessVerificationCode,
+  type FirstAccessChannel,
+  FIRST_ACCESS_RESEND_COOLDOWN_MS,
+  isValidFirstAccessDestination,
+  listDeliveryAttempts,
+  markFirstAccessResendCooldown,
+  maskEmailAddress,
+  maskPhoneNumber,
+  normalizeFirstAccessDestination,
+  verifyFirstAccessChallenge,
+} from './verificationDelivery.ts';
+import {
   formatMessageWithButtonsForWhatsapp,
   sanitizeMessageButtons,
 } from '../utils/crmMessageButtons.ts';
@@ -2572,6 +2587,194 @@ export function createApiApp(): express.Express {
     }
 
     return res.status(200).json({ ok: true, verified: true });
+  });
+
+  // =========================================================================
+  // FIRST-ACCESS IDENTITY VERIFICATION (SMS / EMAIL) & APPROVAL NOTIFICATIONS
+  // =========================================================================
+  app.post('/api/auth/first-access/send-code', async (req, res) => {
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada para envio de código de verificação.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const channel: FirstAccessChannel | null =
+      body.channel === 'email' || body.channel === 'sms' ? body.channel : null;
+    const userId = typeof body.userId === 'string' ? body.userId.trim().slice(0, 120) : '';
+    const userName =
+      typeof body.userName === 'string' ? body.userName.trim().slice(0, 120) : 'Usuário';
+    const officeName =
+      typeof body.officeName === 'string'
+        ? body.officeName.trim().slice(0, 140)
+        : 'APEX Inteligência Empresarial';
+    const rawDestination = typeof body.destination === 'string' ? body.destination : '';
+
+    if (!channel || !userId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Canal de verificação (SMS ou e-mail) e identificação do usuário são obrigatórios.',
+      });
+    }
+
+    const destinationNormalized = normalizeFirstAccessDestination(channel, rawDestination);
+    if (!isValidFirstAccessDestination(channel, destinationNormalized)) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          channel === 'email'
+            ? 'O e-mail cadastrado não é válido para envio de código.'
+            : 'O celular cadastrado não é válido para envio de SMS.',
+      });
+    }
+
+    const cooldownKey = `${userId}:${channel}`;
+    const cooldown = checkFirstAccessResendCooldown(cooldownKey);
+    if (!cooldown.allowed) {
+      return res.status(429).json({
+        ok: false,
+        cooldownActive: true,
+        retryAfterSec: cooldown.retryAfterSec,
+        error: `Aguarde ${cooldown.retryAfterSec} segundo(s) antes de solicitar um novo código.`,
+      });
+    }
+
+    const challenge = createFirstAccessChallenge({
+      userId,
+      channel,
+      destinationNormalized,
+    });
+
+    const delivery = await dispatchFirstAccessVerificationCode({
+      channel,
+      destinationNormalized,
+      userName,
+      officeName,
+      code: challenge.code,
+    });
+
+    // Apply resend cooldown after real dispatch attempt (even on provider_unconfigured to prevent spam)
+    markFirstAccessResendCooldown(cooldownKey);
+
+    const maskedDestination =
+      channel === 'email'
+        ? maskEmailAddress(destinationNormalized)
+        : maskPhoneNumber(destinationNormalized);
+
+    return res.status(200).json({
+      ok: true,
+      delivered: delivery.delivered,
+      deliveryStatus: delivery.status,
+      provider: delivery.provider,
+      detail: delivery.detail,
+      maskedDestination,
+      resendCooldownSec: Math.round(FIRST_ACCESS_RESEND_COOLDOWN_MS / 1000),
+      challengeToken: delivery.delivered ? challenge.token : undefined,
+      expiresAt: delivery.delivered ? challenge.expiresAt : undefined,
+    });
+  });
+
+  app.post('/api/auth/first-access/verify-code', (req, res) => {
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada para validação do código.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const channel: FirstAccessChannel | null =
+      body.channel === 'email' || body.channel === 'sms' ? body.channel : null;
+    const userId = typeof body.userId === 'string' ? body.userId.trim().slice(0, 120) : '';
+    const token = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const rawDestination = typeof body.destination === 'string' ? body.destination : '';
+
+    if (!channel || !userId || !token || !code) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Informe o código de 6 dígitos recebido para confirmar sua identidade.',
+      });
+    }
+
+    const destinationNormalized = normalizeFirstAccessDestination(channel, rawDestination);
+    const verified = verifyFirstAccessChallenge({
+      token,
+      code,
+      userId,
+      channel,
+      destinationNormalized,
+    });
+
+    if (!verified.ok) {
+      return res.status(verified.statusCode).json({
+        ok: false,
+        error: verified.error,
+        locked: verified.locked,
+        remainingAttempts: verified.remainingAttempts,
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      verified: true,
+      verificationProof: verified.verificationProof,
+      verifiedAtIso: verified.verifiedAtIso,
+    });
+  });
+
+  app.post('/api/notifications/access-approved', async (req, res) => {
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const userName = typeof body.userName === 'string' ? body.userName.trim().slice(0, 120) : '';
+    const username = typeof body.username === 'string' ? body.username.trim().slice(0, 80) : '';
+    const companyName =
+      typeof body.companyName === 'string' ? body.companyName.trim().slice(0, 160) : '';
+    const officeName =
+      typeof body.officeName === 'string'
+        ? body.officeName.trim().slice(0, 140)
+        : 'APEX Inteligência Empresarial';
+    const protocolo =
+      typeof body.protocolo === 'string' ? body.protocolo.trim().slice(0, 40) : undefined;
+    const email = typeof body.email === 'string' ? body.email.trim().slice(0, 160) : undefined;
+    const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 40) : undefined;
+
+    if (!userName || !companyName) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Nome do usuário e empresa vinculada são obrigatórios para notificação.',
+      });
+    }
+
+    const deliveries = await dispatchAccessApprovedNotifications({
+      userName,
+      username: username || userName,
+      companyName,
+      officeName,
+      protocolo,
+      email,
+      phone,
+    });
+
+    return res.status(200).json({
+      ok: true,
+      deliveries,
+    });
+  });
+
+  app.get('/api/notifications/delivery-logs', (_req, res) => {
+    return res.status(200).json({
+      ok: true,
+      logs: listDeliveryAttempts(50),
+    });
   });
 
   // =========================================================================

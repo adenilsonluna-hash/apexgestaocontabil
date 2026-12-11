@@ -52,14 +52,21 @@ interface FilePreviewModalProps {
   onNotify: (msg: string, isOk?: boolean) => void;
 }
 
-interface PdfCanvasViewerProps {
+export interface PdfCanvasViewerProps {
   blob: Blob;
   zoom: number;
-  onPageCountChange: (count: number) => void;
+  maxHeightClass?: string;
+  onPageCountChange?: (count: number) => void;
   onError: (msg: string) => void;
 }
 
-function PdfCanvasViewer({ blob, zoom, onPageCountChange, onError }: PdfCanvasViewerProps) {
+export function PdfCanvasViewer({
+  blob,
+  zoom,
+  maxHeightClass = 'max-h-[68vh] min-h-[320px]',
+  onPageCountChange,
+  onError,
+}: PdfCanvasViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [rendering, setRendering] = useState(true);
@@ -86,7 +93,7 @@ function PdfCanvasViewer({ blob, zoom, onPageCountChange, onError }: PdfCanvasVi
           void loadingTask.destroy();
           return;
         }
-        onPageCountChange(doc.numPages);
+        onPageCountChange?.(doc.numPages);
         setPdfDoc(doc);
       } catch (err) {
         if (!cancelled) {
@@ -208,7 +215,7 @@ function PdfCanvasViewer({ blob, zoom, onPageCountChange, onError }: PdfCanvasVi
       data-testid="pdf-viewer-container"
       data-rendering={rendering ? 'true' : 'false'}
       aria-busy={rendering}
-      className="relative rounded-lg border border-[#E0E4EC] dark:border-[#22314D] bg-[#EEF2F7] dark:bg-[#0A1424] max-h-[68vh] min-h-[320px] overflow-auto"
+      className={`relative rounded-lg border border-[#E0E4EC] dark:border-[#22314D] bg-[#EEF2F7] dark:bg-[#0A1424] ${maxHeightClass} overflow-auto`}
     >
       {rendering && !hasRenderedOnce && (
         <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[#EEF2F7]/90 dark:bg-[#0A1424]/90 text-xs font-semibold text-[#4B5A73] dark:text-[#B3BFD3]">

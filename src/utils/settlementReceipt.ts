@@ -49,6 +49,8 @@ export interface SettlementReceiptContext {
   notes?: string;
   /** Name/code of the authenticated user who settled the account. */
   settledBy?: string;
+  /** Exact ISO timestamp of when the settlement was recorded. */
+  settledAtIso?: string;
   /** The issuing company (client company when scoped to a client, or APEX office). */
   issuerCompany?: Client | null;
   ledgerEntry?: LedgerEntry;
@@ -68,14 +70,23 @@ export function resolveNextOfficeReceiptNumber(
 }
 
 export function resolveNextPortalReceiptNumber(
-  state: Pick<AppState, 'clientIssuedReceipts'>,
+  state: Pick<AppState, 'clientIssuedReceipts'> &
+    Partial<Pick<AppState, 'clientFinancialBills'>>,
   clientId: string,
   dateIso: string,
 ): string {
   const year = Number((dateIso || '').slice(0, 4)) || new Date().getFullYear();
-  const existingNums = (state.clientIssuedReceipts || [])
+  const existingNums: string[] = (state.clientIssuedReceipts || [])
     .filter((r) => r.cli === clientId)
     .map((r) => r.numero);
+  (state.clientFinancialBills || [])
+    .filter((b) => b.cli === clientId)
+    .forEach((b) => {
+      if (b.reciboNumero) existingNums.push(b.reciboNumero);
+      (b.baixas || []).forEach((bx) => {
+        if (bx.reciboNumero) existingNums.push(bx.reciboNumero);
+      });
+    });
   return nextClientReceiptNumber(existingNums, year);
 }
 
@@ -400,6 +411,7 @@ export function buildSettlementReceiptContextFromLedger(
     forma: settlement?.forma || entry.forma || 'Pix',
     notes: settlement?.robs || entry.robs,
     settledBy: settlement?.baixadoPor || entry.baixadoPor,
+    settledAtIso: settlement?.baixadoEmIso || entry.baixadoEmIso,
     issuerCompany: ownerCompany,
     ledgerEntry: entry,
   };
@@ -415,6 +427,7 @@ export function buildSettlementReceiptContextFromPortalBill(
     notes?: string;
     receiptNumber?: string;
     settledBy?: string;
+    settledAtIso?: string;
     amount?: number;
     originalAmount?: number;
     remainingAfter?: number;
@@ -457,6 +470,7 @@ export function buildSettlementReceiptContextFromPortalBill(
     forma: opts?.forma || lastSettlement?.forma || bill.formaPagamento || 'Pix',
     notes: opts?.notes ?? lastSettlement?.obs ?? bill.observacoes,
     settledBy: opts?.settledBy || lastSettlement?.baixadoPor || bill.baixadoPor,
+    settledAtIso: opts?.settledAtIso || lastSettlement?.baixadoEmIso || bill.baixadoEmIso,
     issuerCompany: client,
     portalBill: bill,
   };

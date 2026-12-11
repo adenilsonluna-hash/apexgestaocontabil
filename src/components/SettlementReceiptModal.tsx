@@ -4,8 +4,10 @@ import {
   Download,
   Eye,
   FileSignature,
+  FileText,
   ReceiptText,
   ShieldCheck,
+  UserCheck,
 } from 'lucide-react';
 import {
   AppState,
@@ -19,6 +21,7 @@ import {
 import { brl, formatDate } from '../utils/format';
 import { blobToUint8Array } from '../utils/pdfSignatureStamp';
 import { persistA3PlacementInState } from '../utils/a3PlacementCoords';
+import { formatSettlementTimestampBr } from '../utils/clientSettlementAudit';
 import {
   finalizeSettlementReceiptWithSignatures,
   generateSettlementReceiptPdf,
@@ -32,7 +35,7 @@ import {
   DocumentSignerTarget,
 } from './DocumentSignerModal';
 import { DocumentSigningOptionsPanel } from './DocumentSigningOptionsPanel';
-import { PreviewTarget } from './FilePreviewModal';
+import { PdfCanvasViewer, PreviewTarget } from './FilePreviewModal';
 import { Modal } from './Modal';
 
 export interface SettlementReceiptModalProps {
@@ -40,6 +43,7 @@ export interface SettlementReceiptModalProps {
   state: AppState;
   context: SettlementReceiptContext | null;
   justSettled?: boolean;
+  autoShowInlinePdf?: boolean;
   initialSelection?: DocumentSigningSelection;
   onClose: () => void;
   onUpdateState?: (updater: (prev: AppState) => AppState, auditAction?: string) => void;
@@ -52,6 +56,7 @@ export function SettlementReceiptModal({
   state,
   context,
   justSettled = false,
+  autoShowInlinePdf = false,
   initialSelection,
   onClose,
   onUpdateState,
@@ -71,6 +76,12 @@ export function SettlementReceiptModal({
     filename: string;
     label: string;
   } | null>(null);
+  const [inlinePdfPreview, setInlinePdfPreview] = useState<{
+    blob: Blob;
+    filename: string;
+  } | null>(null);
+  const [inlinePdfLoading, setInlinePdfLoading] = useState(false);
+  const [inlinePdfError, setInlinePdfError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || !context) return;
@@ -90,6 +101,48 @@ export function SettlementReceiptModal({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, context?.receiptNumber, context?.description]);
+
+  useEffect(() => {
+    if (!open || !context || !autoShowInlinePdf) {
+      setInlinePdfPreview(null);
+      setInlinePdfLoading(false);
+      setInlinePdfError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setInlinePdfLoading(true);
+    setInlinePdfError(null);
+
+    generateSettlementReceiptPdf(state, context)
+      .then((res) => {
+        if (cancelled) return;
+        setInlinePdfPreview({ blob: res.blob, filename: res.filename });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInlinePdfPreview(null);
+          setInlinePdfError('Não foi possível renderizar a prévia do PDF.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setInlinePdfLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    autoShowInlinePdf,
+    context?.receiptNumber,
+    context?.description,
+    context?.amount,
+    context?.date,
+    context?.settledBy,
+    state,
+    context,
+  ]);
 
   if (!context) return null;
 
@@ -227,7 +280,7 @@ export function SettlementReceiptModal({
             : `${isPayment ? 'Recibo de Pagamento' : 'Recibo'} nº ${context.receiptNumber}`
         }
         onClose={onClose}
-        maxWidthClass="max-w-xl"
+        maxWidthClass={autoShowInlinePdf ? 'max-w-3xl' : 'max-w-xl'}
       >
         <div data-testid="settlement-receipt-modal" className="space-y-4">
           {justSettled && (
@@ -286,9 +339,18 @@ export function SettlementReceiptModal({
                 <strong className="text-slate-900 dark:text-white">{context.forma}</strong>
               </div>
               {context.settledBy && (
-                <div className="sm:col-span-2" data-testid="settlement-receipt-settled-by">
-                  <span className="text-slate-500 dark:text-slate-400">Baixado por: </span>
-                  <strong className="text-slate-900 dark:text-white">{context.settledBy}</strong>
+                <div
+                  className="sm:col-span-2 mt-1 pt-2 border-t border-slate-200/80 dark:border-[#1E304F] flex flex-wrap items-center justify-between gap-2"
+                  data-testid="settlement-receipt-settled-by"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                    <UserCheck className="h-3.5 w-3.5 text-[#0E7A54] dark:text-[#34D399] shrink-0" aria-hidden="true" />
+                    <span>Baixado por:</span>
+                    <strong className="text-[#0B1F3A] dark:text-white">{context.settledBy}</strong>
+                  </span>
+                  <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+                    Registro: {formatSettlementTimestampBr(context.settledAtIso, context.date)}
+                  </span>
                 </div>
               )}
             </div>
@@ -299,6 +361,45 @@ export function SettlementReceiptModal({
               </div>
             )}
           </div>
+
+          {/* Inline PDF Receipt Preview (rendered via PDF.js canvas — works in iframes & all browsers without auto-download) */}
+          {autoShowInlinePdf && (
+            <div
+              data-testid="settlement-receipt-inline-pdf"
+              className="rounded-xl border border-slate-200 dark:border-[#22314D] bg-white dark:bg-[#081224] overflow-hidden"
+            >
+              <div className="px-3.5 py-2 border-b border-slate-200/80 dark:border-[#1E304F] bg-slate-50 dark:bg-[#0B182E] flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-bold text-[#0B1F3A] dark:text-slate-100">
+                  <FileText className="h-3.5 w-3.5 text-[#C89B3C]" aria-hidden="true" />
+                  Recibo em PDF — Nº {context.receiptNumber}
+                </span>
+                {inlinePdfPreview?.filename && (
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
+                    {inlinePdfPreview.filename}
+                  </span>
+                )}
+              </div>
+              {inlinePdfLoading ? (
+                <div className="h-[240px] flex items-center justify-center text-xs text-slate-500 dark:text-slate-400">
+                  Gerando recibo em PDF...
+                </div>
+              ) : inlinePdfPreview && !inlinePdfError ? (
+                <div className="p-2">
+                  <PdfCanvasViewer
+                    blob={inlinePdfPreview.blob}
+                    zoom={1}
+                    maxHeightClass="max-h-[300px] min-h-[220px]"
+                    onError={setInlinePdfError}
+                  />
+                </div>
+              ) : (
+                <div className="h-[120px] flex items-center justify-center text-xs text-slate-500 dark:text-slate-400 px-4 text-center">
+                  {inlinePdfError ||
+                    'Use os botões abaixo para visualizar em tela cheia ou baixar o recibo em PDF.'}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Signature Options Panel (Manual signature image + Automatic A1 Certificate) */}
           <DocumentSigningOptionsPanel

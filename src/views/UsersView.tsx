@@ -18,10 +18,14 @@ import { PasswordRevocationPanel } from '../components/PasswordRevocationPanel';
 import { UnifiedPermissionsTable } from '../components/UnifiedPermissionsTable';
 import { UnifiedUserFormModal } from '../components/UnifiedUserFormModal';
 import {
+  appendPortalRequestDeliveryLogs,
   approveExternalUserRequest,
-  blockExternalUserRequest,
   countPendingExternalUserRequests,
+  rejectExternalUserRequest,
+  requestExternalComplementaryData,
+  startExternalRequestAnalysis,
 } from '../utils/externalUserOnboarding';
+import { DEFAULT_FIRST_ACCESS_PASSWORD } from '../utils/firstAccessSecurity';
 import { unlockUserByAuditorMaster } from '../utils/authSecurity';
 import { uid } from '../utils/format';
 import {
@@ -432,6 +436,60 @@ export const UsersView: React.FC<UsersViewProps> = ({
     onNotify(`Solicitação ${request.protocolo} recusada e registrada em auditoria.`, true);
   };
 
+  const handleStartExternalAnalysis = (request: PortalRequest) => {
+    const result = startExternalRequestAnalysis({
+      actorRole: currentRole,
+      isOriginalMaster: canSwitchSessionRole,
+      simulatedRole,
+      masterName: currentUserName,
+      request,
+      portalRequests: externalRequests,
+    });
+    if (!result.ok) {
+      onNotify(result.error);
+      return;
+    }
+    onUpdateState(
+      (prev) => ({
+        ...prev,
+        portalRequests: result.nextPortalRequests,
+      }),
+      `Iniciou análise da solicitação ${request.protocolo || request.id} (${request.nome})`,
+    );
+    onNotify(`Solicitação ${request.protocolo || ''} marcada como "Em análise".`, true);
+  };
+
+  const handleRequestExternalComplementation = (
+    request: PortalRequest,
+    detalhesSolicitados: string,
+  ): boolean => {
+    const result = requestExternalComplementaryData({
+      actorRole: currentRole,
+      isOriginalMaster: canSwitchSessionRole,
+      simulatedRole,
+      masterName: currentUserName,
+      request,
+      detalhesSolicitados,
+      portalRequests: externalRequests,
+    });
+    if (!result.ok) {
+      onNotify(result.error);
+      return false;
+    }
+    onUpdateState(
+      (prev) => ({
+        ...prev,
+        portalRequests: result.nextPortalRequests,
+      }),
+      `Solicitou dados complementares para ${request.nome} (${request.protocolo || request.id}): ${detalhesSolicitados.trim().slice(0, 120)}`,
+    );
+    onNotify(
+      `Solicitação ${request.protocolo || ''} atualizada para "Aguardando dados complementares".`,
+      true,
+    );
+    return true;
+  };
+
   const handleApproveExternalUser = async (opts: {
     request: PortalRequest;
     targetCompanyId: string;
@@ -439,14 +497,16 @@ export const UsersView: React.FC<UsersViewProps> = ({
     assignedModules: SystemModuleKey[];
     observacaoMaster?: string;
   }): Promise<boolean> => {
-    let fallbackCredentials: { salt: string; h: string; mustChangePassword?: boolean } | undefined;
-    let generatedTempPass = '';
-    if (!opts.request.passwordSalt || !opts.request.passwordHash) {
-      generatedTempPass = generateTemporaryPassword(10);
-      const salt = uid() + uid();
-      const h = await hashPassword(generatedTempPass, salt);
-      fallbackCredentials = { salt, h, mustChangePassword: true };
-    }
+    // Always hash the standard initial first-access password ("123456") with a per-user random salt
+    // and enforce mandatory first-access identity verification + password replacement.
+    const salt = uid() + uid();
+    const h = await hashPassword(DEFAULT_FIRST_ACCESS_PASSWORD, salt);
+    const fallbackCredentials = {
+      salt,
+      h,
+      mustChangePassword: true,
+      firstAccessPending: true,
+    };
 
     const result = approveExternalUserRequest({
       actorRole: currentRole,
@@ -478,34 +538,66 @@ export const UsersView: React.FC<UsersViewProps> = ({
         team: result.nextTeam,
         portalRequests: result.nextPortalRequests,
       }),
-      `Liberou usuário externo ${result.member.nome} (${result.member.codigo || result.member.user}) vinculado à empresa ${result.company.nome}`,
+      `Aprovou solicitação ${opts.request.protocolo || opts.request.id}, criou usuário ${result.member.nome} (${result.member.codigo || result.member.user}) vinculado à empresa ${result.company.nome} com senha inicial padrão e troca obrigatória no primeiro acesso`,
       { empresaId: result.company.id, empresaNome: result.company.nome },
     );
 
+    // Dispatch honest backend approval notifications (Email / SMS) and persist real delivery status
+    try {
+      const notifRes = await fetch('/api/notifications/access-approved', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requestId: opts.request.id,
+          protocolo: opts.request.protocolo,
+          userName: result.member.nome,
+          username: result.member.user,
+          companyName: result.company.nome,
+          email: result.member.email,
+          phone: result.member.telefone,
+          officeName,
+        }),
+      });
+      if (notifRes.ok) {
+        const payload = await notifRes.json();
+        if (Array.isArray(payload.deliveries) && payload.deliveries.length > 0) {
+          onUpdateState((prev) => ({
+            ...prev,
+            portalRequests: appendPortalRequestDeliveryLogs(
+              prev.portalRequests,
+              opts.request.id,
+              payload.deliveries,
+              currentUserName,
+            ),
+          }));
+        }
+      }
+    } catch {
+      // Non-blocking: approval succeeded; delivery attempt failure is safely ignored if offline
+    }
+
     onNotify(
-      result.usedTemporaryPassword && generatedTempPass
-        ? `Usuário ${result.member.nome} liberado para ${result.company.nome}. Senha temporária inicial: ${generatedTempPass}`
-        : `Usuário externo ${result.member.nome} liberado e vinculado à empresa ${result.company.nome}.`,
+      `Acesso aprovado para ${result.member.nome} na empresa ${result.company.nome}. Primeiro acesso exigirá confirmação por SMS ou e-mail e criação de nova senha pessoal.`,
       true,
     );
     return true;
   };
 
-  const handleBlockExternalUser = (request: PortalRequest, observacaoMaster?: string) => {
-    const result = blockExternalUserRequest({
+  const handleRejectExternalUser = (request: PortalRequest, justificativa: string): boolean => {
+    const result = rejectExternalUserRequest({
       actorRole: currentRole,
       isOriginalMaster: canSwitchSessionRole,
       simulatedRole,
       masterName: currentUserName,
       request,
-      observacaoMaster,
+      justificativa,
       team: state.team,
       authUsers,
       portalRequests: externalRequests,
     });
     if (!result.ok) {
       onNotify(result.error);
-      return;
+      return false;
     }
 
     onSyncAuthUsers(() => result.nextAuthUsers);
@@ -515,10 +607,11 @@ export const UsersView: React.FC<UsersViewProps> = ({
         team: result.nextTeam,
         portalRequests: result.nextPortalRequests,
       }),
-      `Recusou/bloqueou solicitação de usuário externo ${request.nome} (${request.empresa})`,
-      { empresaId: request.cli, empresaNome: request.empresa },
+      `Indeferiu solicitação ${request.protocolo || request.id} de ${request.nome} (${request.empresaInformada || request.empresa}) — Justificativa: ${justificativa.trim().slice(0, 140)}`,
+      { empresaId: request.cli, empresaNome: request.empresaInformada || request.empresa },
     );
-    onNotify(`Solicitação de ${request.nome} bloqueada e registrada em auditoria.`, true);
+    onNotify(`Solicitação de ${request.nome} indeferida e registrada em auditoria.`, true);
+    return true;
   };
 
   return (
@@ -763,9 +856,13 @@ export const UsersView: React.FC<UsersViewProps> = ({
           requests={externalRequests}
           clients={state.c}
           isRealMaster={isRealMaster}
+          onStartAnalysis={handleStartExternalAnalysis}
+          onRequestComplementation={handleRequestExternalComplementation}
           onApproveExternalUser={handleApproveExternalUser}
-          onBlockExternalUser={handleBlockExternalUser}
-          onOpenCompanyRegistrationLink={onOpenCompanyRegistrationLink}
+          onRejectExternalUser={handleRejectExternalUser}
+          onOpenPublicRegistrationLink={
+            onOpenCompanyRegistrationLink ? () => onOpenCompanyRegistrationLink('') : undefined
+          }
           onNotify={onNotify}
         />
       )}

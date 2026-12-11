@@ -58,7 +58,7 @@ const empresaB = makeClient({
   doc: '44.555.666/0001-72',
 });
 
-test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full settlement, forecast vs realized cash flow, estorno, cancellation, and company isolation', () => {
+test('strict per-company financial isolation: entries, settlements, reversals, edits, and cancellations never mirror or mutate another company', () => {
   // Initial realized balance before period (Saldo Inicial = R$ 500 for Empresa A, R$ 2.000 for Empresa B)
   let state: Pick<AppState, 'c' | 'clientFinancialBills' | 'bookkeepingEntries'> = {
     c: [apexOffice, empresaA, empresaB],
@@ -87,7 +87,7 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     ],
   };
 
-  // 1. External non-registered customer MUST NOT generate any intercompany obligation
+  // 1. External customer bill belongs strictly to Empresa A
   const extRes = createBillWithIntercompanySync(state, {
     cli: empresaA.id,
     tipo: 'receber',
@@ -107,8 +107,8 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     state = { ...state, clientFinancialBills: extRes.nextBills };
   }
 
-  // 2. Empresa A bills Empresa B for R$ 1.000,00 -> MUST auto-create AP in Empresa B
-  const icRes = createBillWithIntercompanySync(state, {
+  // 2. Empresa A bills Empresa B (another registered company) for R$ 1.000,00 -> MUST NOT auto-create any bill in Empresa B!
+  const aToBRes = createBillWithIntercompanySync(state, {
     cli: empresaA.id,
     tipo: 'receber',
     descricao: 'Consultoria Mensal Dezembro',
@@ -119,21 +119,43 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     vencimento: '2026-12-15',
     refToday: '2026-12-10',
   });
-  assert.equal(icRes.ok, true);
-  assert.ok(icRes.ok && icRes.mirroredBill);
-  const billA = icRes.ok ? icRes.primaryBill : null!;
-  const billB = icRes.ok ? icRes.mirroredBill! : null!;
+  assert.equal(aToBRes.ok, true);
+  assert.ok(aToBRes.ok);
+  assert.equal(aToBRes.mirroredBill, null, 'Must never automatically mirror a bill to Empresa B');
+  assert.equal(aToBRes.counterpartCompany, null);
+  const billA = aToBRes.primaryBill;
   assert.equal(billA.cli, empresaA.id);
   assert.equal(billA.tipo, 'receber');
+  assert.equal(billA.linkedBillId, undefined);
+  assert.equal(billA.intercompanyOpId, undefined);
+  assert.equal(
+    aToBRes.nextBills.filter((b) => b.cli === empresaB.id).length,
+    0,
+    'Empresa B must remain completely untouched when Empresa A launches a bill',
+  );
+  state = { ...state, clientFinancialBills: aToBRes.nextBills };
+
+  // 3. Empresa B independently registers its own payable to Empresa A
+  const bOwnRes = createBillWithIntercompanySync(state, {
+    cli: empresaB.id,
+    tipo: 'pagar',
+    descricao: 'Consultoria Mensal Dezembro',
+    contraparte: empresaA.nome,
+    contraparteDoc: empresaA.doc,
+    categoria: 'Serviços de Terceiros',
+    valor: 1000,
+    vencimento: '2026-12-15',
+    refToday: '2026-12-10',
+  });
+  assert.equal(bOwnRes.ok, true);
+  assert.ok(bOwnRes.ok);
+  const billB = bOwnRes.primaryBill;
   assert.equal(billB.cli, empresaB.id);
   assert.equal(billB.tipo, 'pagar');
-  assert.equal(billA.intercompanyOpId, billB.intercompanyOpId);
-  assert.equal(billA.linkedBillId, billB.id);
-  assert.equal(billB.linkedBillId, billA.id);
-  assert.equal(billB.valor, 1000);
-  state = { ...state, clientFinancialBills: icRes.ok ? icRes.nextBills : [] };
+  assert.equal(billB.linkedBillId, undefined);
+  state = { ...state, clientFinancialBills: bOwnRes.nextBills };
 
-  // 3. Duplicate guard rejects identical double entry
+  // 4. Duplicate guard rejects identical double entry within the same company
   const dupRes = createBillWithIntercompanySync(state, {
     cli: empresaA.id,
     tipo: 'receber',
@@ -147,34 +169,21 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
   });
   assert.equal(dupRes.ok, false);
 
-  // 4. Before settlement: Forecasted vs Realized (ZERO open bills counted as realized cash!)
-  const snapABefore = buildCompanyFinancialSnapshot(
-    state,
-    empresaA.id,
-    { month: '2026-12', granularity: 'diario' },
-    '2026-12-10',
-  );
-  assert.equal(snapABefore.saldoInicial, 500);
-  assert.equal(snapABefore.entradasRealizadas, 0);
-  assert.equal(snapABefore.entradasPrevistas, 1300); // 1000 (Empresa B) + 300 (externo)
-  assert.equal(snapABefore.saldoRealizado, 500);
-  assert.equal(snapABefore.saldoPrevisto, 1800);
+  // 5. Tenant guard rejects cross-company settlement attempt (Empresa B trying to settle Empresa A's bill)
+  const crossSettleBlocked = settleBillWithSync(state, {
+    billId: billA.id,
+    expectedClientId: empresaB.id,
+    amount: 400,
+    settledDate: '2026-12-12',
+    forma: 'Pix',
+    refToday: '2026-12-12',
+  });
+  assert.equal(crossSettleBlocked.ok, false);
 
-  const snapBBefore = buildCompanyFinancialSnapshot(
-    state,
-    empresaB.id,
-    { month: '2026-12', granularity: 'semanal' },
-    '2026-12-10',
-  );
-  assert.equal(snapBBefore.saldoInicial, 2000);
-  assert.equal(snapBBefore.saidasRealizadas, 0);
-  assert.equal(snapBBefore.saidasPrevistas, 1000);
-  assert.equal(snapBBefore.saldoRealizado, 2000);
-  assert.equal(snapBBefore.saldoPrevisto, 1000);
-
-  // 5. Partial payment of R$ 400,00 by Empresa B -> auto-updates Empresa A & Realized Cash Flow!
+  // 6. Partial payment of R$ 400,00 by Empresa B updates ONLY Empresa B (Empresa A stays R$ 0 settled!)
   const partialRes = settleBillWithSync(state, {
     billId: billB.id,
+    expectedClientId: empresaB.id,
     amount: 400,
     settledDate: '2026-12-12',
     forma: 'Pix',
@@ -185,10 +194,7 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     assert.equal(getBillPaidAmount(partialRes.updatedBill), 400);
     assert.equal(getBillRemainingAmount(partialRes.updatedBill), 600);
     assert.equal(getBillStatus(partialRes.updatedBill, '2026-12-12'), 'parcial');
-    assert.ok(partialRes.updatedCounterpartBill);
-    assert.equal(getBillPaidAmount(partialRes.updatedCounterpartBill!), 400);
-    assert.equal(getBillRemainingAmount(partialRes.updatedCounterpartBill!), 600);
-    assert.equal(getBillStatus(partialRes.updatedCounterpartBill!, '2026-12-12'), 'parcial');
+    assert.equal(partialRes.updatedCounterpartBill, null);
     state = {
       ...state,
       clientFinancialBills: partialRes.nextBills,
@@ -196,17 +202,17 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     };
   }
 
-  // Verify ZERO double-counting after partial settlement!
-  const snapAPartial = buildCompanyFinancialSnapshot(
+  // Empresa A remains strictly unaffected by Empresa B's payment
+  const snapAAfterBPartial = buildCompanyFinancialSnapshot(
     state,
     empresaA.id,
     { month: '2026-12', granularity: 'mensal' },
     '2026-12-12',
   );
-  assert.equal(snapAPartial.entradasRealizadas, 400);
-  assert.equal(snapAPartial.entradasPrevistas, 900); // 600 remaining (B) + 300 (externo)
-  assert.equal(snapAPartial.saldoRealizado, 900); // 500 + 400
-  assert.equal(snapAPartial.saldoPrevisto, 1800); // 900 + 900 (identical total projection!)
+  assert.equal(snapAAfterBPartial.entradasRealizadas, 0);
+  assert.equal(snapAAfterBPartial.entradasPrevistas, 1300);
+  assert.equal(snapAAfterBPartial.saldoRealizado, 500);
+  assert.equal(snapAAfterBPartial.saldoPrevisto, 1800);
 
   const snapBPartial = buildCompanyFinancialSnapshot(
     state,
@@ -219,9 +225,10 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
   assert.equal(snapBPartial.saldoRealizado, 1600);
   assert.equal(snapBPartial.saldoPrevisto, 1000);
 
-  // 6. Final settlement of remaining R$ 600,00 by Empresa B -> both bills become quitado!
+  // 7. Final settlement & reversal on Empresa B stays strictly isolated to Empresa B
   const finalRes = settleBillWithSync(state, {
     billId: billB.id,
+    expectedClientId: empresaB.id,
     amount: 600,
     settledDate: '2026-12-14',
     forma: 'TED',
@@ -232,7 +239,7 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
   if (finalRes.ok) {
     secondSettlementId = finalRes.createdSettlement.id;
     assert.equal(getBillStatus(finalRes.updatedBill, '2026-12-14'), 'quitado');
-    assert.equal(getBillStatus(finalRes.updatedCounterpartBill!, '2026-12-14'), 'quitado');
+    assert.equal(finalRes.updatedCounterpartBill, null);
     state = {
       ...state,
       clientFinancialBills: finalRes.nextBills,
@@ -240,52 +247,34 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     };
   }
 
-  const snapAFinal = buildCompanyFinancialSnapshot(state, empresaA.id, { month: '2026-12' }, '2026-12-14');
-  assert.equal(snapAFinal.entradasRealizadas, 1000);
-  assert.equal(snapAFinal.entradasPrevistas, 300); // only external bill remains open
-  assert.equal(snapAFinal.saldoRealizado, 1500);
-  assert.equal(snapAFinal.saldoPrevisto, 1800);
-
-  // 7. Partial Reversal / Estorno of the second R$ 600,00 settlement -> reopens R$ 600 on BOTH A & B!
   const revRes = reverseBillSettlementWithSync(state, {
     billId: billB.id,
+    expectedClientId: empresaB.id,
     settlementId: secondSettlementId,
     refToday: '2026-12-14',
   });
   assert.equal(revRes.ok, true);
   if (revRes.ok) {
     assert.equal(getBillRemainingAmount(revRes.updatedBill), 600);
-    assert.equal(getBillRemainingAmount(revRes.updatedCounterpartBill!), 600);
+    assert.equal(revRes.updatedCounterpartBill, null);
     state = {
       ...state,
       clientFinancialBills: revRes.nextBills,
       bookkeepingEntries: revRes.nextBookkeepingEntries,
     };
   }
-  const snapAAfterRev = buildCompanyFinancialSnapshot(state, empresaA.id, { month: '2026-12' }, '2026-12-14');
-  assert.equal(snapAAfterRev.entradasRealizadas, 400);
-  assert.equal(snapAAfterRev.entradasPrevistas, 900);
 
-  // 8. Master audit verifies 100% synchronization, zero issues, and APEX completely isolated from clients
-  const auditBeforeCancel = buildMasterFinancialAudit(state, '2026-12-14');
-  assert.equal(auditBeforeCancel.issues.length, 0);
-  assert.equal(auditBeforeCancel.intercompanyOperations.length, 1);
-  assert.equal(auditBeforeCancel.intercompanyOperations[0].status, 'sincronizado');
-  const apexRow = auditBeforeCancel.companies.find((c) => c.clientId === SELF_OFFICE_CLIENT_ID);
-  assert.ok(apexRow && apexRow.isSelfOffice);
-  assert.equal(apexRow.saldoRealizado, 0);
-  assert.equal(apexRow.totalReceberAberto, 0);
-
-  // 9. Cancellation of intercompany bill -> cancels BOTH A & B and reverses remaining R$ 400 realized cash!
+  // 8. Cancelling Empresa A's bill cancels ONLY Empresa A and leaves Empresa B untouched
   const cancelRes = cancelBillWithSync(state, {
     billId: billA.id,
+    expectedClientId: empresaA.id,
     reason: 'Distrato comercial',
     refToday: '2026-12-15',
   });
   assert.equal(cancelRes.ok, true);
   if (cancelRes.ok) {
     assert.equal(getBillStatus(cancelRes.cancelledBill, '2026-12-15'), 'cancelado');
-    assert.equal(getBillStatus(cancelRes.cancelledCounterpartBill!, '2026-12-15'), 'cancelado');
+    assert.equal(cancelRes.cancelledCounterpartBill, null);
     state = {
       ...state,
       clientFinancialBills: cancelRes.nextBills,
@@ -293,11 +282,17 @@ test('full 10-scenario lifecycle: intercompany AR->AP mirroring, partial & full 
     };
   }
   const snapAAfterCancel = buildCompanyFinancialSnapshot(state, empresaA.id, { month: '2026-12' }, '2026-12-15');
-  assert.equal(snapAAfterCancel.entradasRealizadas, 0);
   assert.equal(snapAAfterCancel.entradasPrevistas, 300);
-  const snapBAfterCancel = buildCompanyFinancialSnapshot(state, empresaB.id, { month: '2026-12' }, '2026-12-15');
-  assert.equal(snapBAfterCancel.saidasRealizadas, 0);
-  assert.equal(snapBAfterCancel.saidasPrevistas, 0);
+  const snapBAfterACancel = buildCompanyFinancialSnapshot(state, empresaB.id, { month: '2026-12' }, '2026-12-15');
+  assert.equal(snapBAfterACancel.saidasRealizadas, 400);
+  assert.equal(snapBAfterACancel.saidasPrevistas, 600);
+
+  // Master audit still keeps APEX isolated from client companies
+  const audit = buildMasterFinancialAudit(state, '2026-12-15');
+  const apexRow = audit.companies.find((c) => c.clientId === SELF_OFFICE_CLIENT_ID);
+  assert.ok(apexRow && apexRow.isSelfOffice);
+  assert.equal(apexRow.saldoRealizado, 0);
+  assert.equal(apexRow.totalReceberAberto, 0);
 });
 
 test('authSecurity locks user after 5 failed attempts, allows ONLY real Auditor Master to unlock, and resolves 2FA', () => {

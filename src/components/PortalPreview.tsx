@@ -90,9 +90,12 @@ import { ClientHelpCenterWorkspace } from './ClientHelpCenterWorkspace';
 import { resolveVisibleClientTutorials } from '../utils/tutorialCatalog';
 import { UnifiedReportsCenterPanel } from './UnifiedReportsCenterPanel';
 
+import { resolvePortalSettlementActor } from '../utils/clientSettlementAudit';
+
 interface PortalPreviewProps {
   client: Client;
   state: AppState;
+  actorName?: string;
   isPreviewOnly?: boolean;
   onPreviewFile: (target: PreviewTarget) => void;
   onUploadFiles?: (files: FileList, docTypeId: string) => Promise<void>;
@@ -113,6 +116,7 @@ const SIT_MAP = {
 export function PortalPreview({
   client,
   state,
+  actorName,
   isPreviewOnly = false,
   onPreviewFile,
   onUploadFiles,
@@ -124,6 +128,7 @@ export function PortalPreview({
   const greeting = getGreetingByHour();
   const cInfo = getClientInfo(client, state.l, today);
   const safeClient = useMemo(() => sanitizeClientForPortal(client), [client]);
+  const effectivePortalActorName = resolvePortalSettlementActor(actorName, safeClient);
   const snapshot = buildClientPortalSnapshot(client, cInfo.permissions, state, today);
   const portalSummary = useMemo(
     () => buildClientPortalSummaryMetrics(client, state, today),
@@ -831,6 +836,9 @@ export function PortalPreview({
             else if (tab === 'contas_receber' && canViewReceivables) setPortalTab('contas_receber');
             else if (tab === 'escrituracao' && canViewCashFlow) setPortalTab('entradas_saidas');
           }}
+          onUpdateState={isPreviewOnly ? undefined : onUpdateState}
+          onPreviewFile={onPreviewFile}
+          onNotify={onNotify}
         />
       )}
 
@@ -840,7 +848,7 @@ export function PortalPreview({
           state={state}
           registeredCompanies={state.c}
           isCompanyRestricted
-          actorName={safeClient.nome}
+          actorName={effectivePortalActorName}
           mode="entradas_saidas"
           canCreate={canCreateCashFlow}
           canEdit={canEditCashFlow}
@@ -859,7 +867,7 @@ export function PortalPreview({
           state={state}
           registeredCompanies={state.c}
           isCompanyRestricted
-          actorName={safeClient.nome}
+          actorName={effectivePortalActorName}
           mode="contas_pagar"
           canCreate={canCreatePayables}
           canEdit={canEditPayables}
@@ -878,7 +886,7 @@ export function PortalPreview({
           state={state}
           registeredCompanies={state.c}
           isCompanyRestricted
-          actorName={safeClient.nome}
+          actorName={effectivePortalActorName}
           mode="contas_receber"
           canCreate={canCreateReceivables}
           canEdit={canEditReceivables}

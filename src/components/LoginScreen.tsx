@@ -1,14 +1,19 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Building2,
   CheckCircle2,
   Eye,
   EyeOff,
+  FileEdit,
+  Lock,
   Mail,
   Moon,
   Phone,
+  Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -28,15 +33,25 @@ import {
   ThemeMode,
   UserRole,
 } from '../types/apex';
-import { formatCnpj, formatCpf, validateCpf } from '../utils/brDocuments';
+import { formatCpf, onlyDigits, validateCpf } from '../utils/brDocuments';
 import { DEFAULT_PERMISSIONS } from '../utils/finance';
 import { hashPassword } from '../utils/storage';
 import {
-  EXTERNAL_USER_ALLOWED_ROLES,
+  buildPortalRequestEvent,
+  findComplementaryRequestByProtocolAndCpf,
   findPendingOrBlockedExternalRequestByIdentifier,
   generateExternalUserRequestProtocol,
-  isExternalClientCompany,
+  normalizePortalRequestStatus,
+  PORTAL_CLIENT_REQUEST_LABEL,
+  PORTAL_REQUEST_STATUS_META,
+  resubmitExternalRequestComplementation,
 } from '../utils/externalUserOnboarding';
+import {
+  FIRST_ACCESS_WELCOME_BODY,
+  FIRST_ACCESS_WELCOME_TITLE,
+  resolveFirstAccessChannels,
+  validateNewStrongPassword,
+} from '../utils/firstAccessSecurity';
 import { todayIso, uid } from '../utils/format';
 import {
   detectLoginIdentifier,
@@ -56,7 +71,6 @@ import {
   resolveTwoFactorChallengeConfig,
 } from '../utils/authSecurity';
 import { SELF_OFFICE_CLIENT_ID } from '../utils/selfOfficeClient';
-import { DEFAULT_MODULES_BY_ROLE } from '../utils/teamAccess';
 import { BrandLogo } from './BrandLogo';
 
 export interface RevocationRequestSubmission {
@@ -92,7 +106,11 @@ interface LoginScreenProps {
   onCompletePasswordReset: (
     userId: string,
     newPasswordHash: { salt: string; h: string },
-    context: { source: 'recovery_channel' | 'forced_change'; channel?: PasswordRecoveryChannel },
+    context: {
+      source: 'recovery_channel' | 'forced_change' | 'first_access_onboarding';
+      channel?: PasswordRecoveryChannel | 'sms';
+      verifiedAtIso?: string;
+    },
   ) => void;
   onRequestPasswordRevocation: (
     payload: RevocationRequestSubmission,
@@ -100,6 +118,7 @@ interface LoginScreenProps {
   onRegisterNewUserRequest?: (
     request: PortalRequest,
   ) => { ok: true; protocol: string } | { ok: false; error: string };
+  onUpdatePortalRequest?: (updatedRequest: PortalRequest) => void;
   onImportInitialSnapshot?: (
     fileName: string,
     rawText: string,
@@ -112,6 +131,7 @@ type AuthScreenMode =
   | 'recover'
   | 'request_revocation'
   | 'force_change_password'
+  | 'first_access_onboarding'
   | 'two_factor';
 type RecoveryStep = 'identify' | 'channel' | 'verify' | 'done';
 
@@ -138,7 +158,7 @@ const verifySaltedCredentials = async (
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   users,
   team,
-  clients = [],
+  clients: _clients = [],
   portalRequests = [],
   officeName,
   brand,
@@ -151,13 +171,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onCompletePasswordReset,
   onRequestPasswordRevocation,
   onRegisterNewUserRequest,
+  onUpdatePortalRequest,
   onImportInitialSnapshot,
 }) => {
   const isSetup = users.length === 0;
-  const externalCompanies = useMemo(
-    () => clients.filter((c) => isExternalClientCompany(c) && c.st !== 'inativo'),
-    [clients],
-  );
 
   // Navigation mode
   const [mode, setMode] = useState<AuthScreenMode>('login');
@@ -176,28 +193,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Self-registration state (Cadastrar tab)
+  // Self-registration state (Cadastrar tab — strictly open company reference text, zero company dropdown!)
+  const [regSubTab, setRegSubTab] = useState<'nova' | 'complementar'>('nova');
   const [regNome, setRegNome] = useState('');
   const [regCpf, setRegCpf] = useState('');
   const [regUsername, setRegUsername] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regTelefone, setRegTelefone] = useState('');
   const [regCargo, setRegCargo] = useState('');
-  const [regCompanyId, setRegCompanyId] = useState<string>(
-    externalCompanies[0]?.id || '__other__',
-  );
   const [regCompanyName, setRegCompanyName] = useState('');
-  const [regCompanyCnpj, setRegCompanyCnpj] = useState('');
-  const [regRole, setRegRole] = useState<Exclude<UserRole, 'auditor'>>('basico');
-  const [regPassword, setRegPassword] = useState('');
-  const [regConfirmPassword, setRegConfirmPassword] = useState('');
-  const [showRegPassword, setShowRegPassword] = useState(false);
   const [regSuccess, setRegSuccess] = useState<{
     protocol: string;
     username: string;
     cpf: string;
     companyName: string;
   } | null>(null);
+
+  // Complementation state inside Register tab
+  const [compProtocol, setCompProtocol] = useState('');
+  const [compCpf, setCompCpf] = useState('');
+  const [compFound, setCompFound] = useState<PortalRequest | null>(null);
+  const [compNome, setCompNome] = useState('');
+  const [compTel, setCompTel] = useState('');
+  const [compEmail, setCompEmail] = useState('');
+  const [compLogin, setCompLogin] = useState('');
+  const [compCargo, setCompCargo] = useState('');
+  const [compEmpresa, setCompEmpresa] = useState('');
+  const [compNote, setCompNote] = useState('');
+  const [compDoneProto, setCompDoneProto] = useState('');
 
   // Import snapshot state (initial setup)
   const [importingSnapshot, setImportingSnapshot] = useState(false);
@@ -229,12 +252,47 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [forcedNewPassword, setForcedNewPassword] = useState('');
   const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
 
+  // First-access onboarding state (approved Portal do Cliente user with default password 123456)
+  const [firstAccessUser, setFirstAccessUser] = useState<LocalUser | null>(null);
+  const [firstAccessChannel, setFirstAccessChannel] = useState<'sms' | 'email'>('email');
+  const [firstAccessChallengeToken, setFirstAccessChallengeToken] = useState('');
+  const [firstAccessCode, setFirstAccessCode] = useState('');
+  const [firstAccessCooldownSec, setFirstAccessCooldownSec] = useState(0);
+  const [firstAccessDeliveryState, setFirstAccessDeliveryState] = useState<{
+    status: 'idle' | 'sent' | 'provider_unconfigured' | 'failed';
+    detail: string;
+    maskedDestination?: string;
+  }>({ status: 'idle', detail: '' });
+  const [firstAccessVerifiedProof, setFirstAccessVerifiedProof] = useState('');
+  const [firstAccessVerifiedAtIso, setFirstAccessVerifiedAtIso] = useState('');
+  const [firstAccessNewPassword, setFirstAccessNewPassword] = useState('');
+  const [firstAccessConfirmPassword, setFirstAccessConfirmPassword] = useState('');
+  const [showFirstAccessPassword, setShowFirstAccessPassword] = useState(false);
+
   // Two-factor authentication (2FA) challenge state
   const [twoFactorUser, setTwoFactorUser] = useState<LocalUser | null>(null);
   const [twoFactorChallengeId, setTwoFactorChallengeId] = useState('');
   const [twoFactorChannel, setTwoFactorChannel] = useState<PasswordRecoveryChannel>('email');
   const [twoFactorDestination, setTwoFactorDestination] = useState('');
   const [twoFactorCode, setTwoFactorCode] = useState('');
+
+  useEffect(() => {
+    if (firstAccessCooldownSec <= 0) return;
+    const id = window.setInterval(() => {
+      setFirstAccessCooldownSec((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [firstAccessCooldownSec]);
+
+  const firstAccessChannels = useMemo(
+    () => (firstAccessUser ? resolveFirstAccessChannels(firstAccessUser, team) : []),
+    [firstAccessUser, team],
+  );
+
+  const firstAccessPasswordEval = useMemo(
+    () => validateNewStrongPassword(firstAccessNewPassword, firstAccessConfirmPassword),
+    [firstAccessNewPassword, firstAccessConfirmPassword],
+  );
 
   const loginDetection = useMemo(
     () => detectLoginIdentifier(loginIdentifier),
@@ -291,11 +349,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
     } else if (nextMode === 'register') {
       setRegSuccess(null);
-      if (!regCompanyId && externalCompanies[0]?.id) {
-        setRegCompanyId(externalCompanies[0].id);
-      }
+      setCompDoneProto('');
     } else if (nextMode === 'login') {
       setForcedUser(null);
+      setFirstAccessUser(null);
+      setFirstAccessChallengeToken('');
+      setFirstAccessVerifiedProof('');
+      setFirstAccessCode('');
+      setFirstAccessNewPassword('');
+      setFirstAccessConfirmPassword('');
+      setFirstAccessDeliveryState({ status: 'idle', detail: '' });
     }
   };
 
@@ -381,30 +444,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
 
       if (resolution.status !== 'matched' || !resolution.user) {
-        // Only reveal pending/blocked external registration status when the submitted
-        // password matches the request's stored hash (prevents CPF/username enumeration)
         const pendingOrBlocked = findPendingOrBlockedExternalRequestByIdentifier(
           portalRequests,
           cleanIdentifier,
         );
-        if (pendingOrBlocked?.passwordSalt && pendingOrBlocked?.passwordHash) {
-          const matchesPendingPass = await verifySaltedCredentials(
-            password,
-            pendingOrBlocked.passwordSalt,
-            pendingOrBlocked.passwordHash,
-          );
-          if (matchesPendingPass) {
-            if (pendingOrBlocked.status === 'pendente') {
-              setError(
-                `Seu cadastro${
-                  pendingOrBlocked.protocolo ? ` (${pendingOrBlocked.protocolo})` : ''
-                } para "${pendingOrBlocked.empresa}" aguarda liberação pelo Administrador Master.`,
-              );
-            } else {
-              setError(
-                `O acesso solicitado para "${pendingOrBlocked.empresa}" está bloqueado. Procure o Administrador Master.`,
-              );
-            }
+        if (pendingOrBlocked) {
+          const st = normalizePortalRequestStatus(pendingOrBlocked.status);
+          if (st === 'aguardando_complementacao') {
+            setError(
+              'Sua solicitação de cadastro está aguardando dados complementares. Acesse "Solicitar cadastro → Complementar / Acompanhar" com seu protocolo e CPF.',
+            );
+            return;
+          }
+          if (st === 'pendente' || st === 'em_analise') {
+            setError(
+              'Sua solicitação de cadastro aguarda análise e aprovação do Auditor Master. O acesso permanece bloqueado até a liberação.',
+            );
+            return;
+          }
+          if (st === 'indeferido') {
+            setError(
+              'A solicitação de acesso vinculada a este cadastro foi indeferida. Entre em contato com a administração do escritório.',
+            );
             return;
           }
         }
@@ -445,6 +506,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
 
       onResetFailedLogin?.(found.id);
+
+      // Mandatory First-Access Identity Verification (SMS/Email) + Personal Password Creation
+      if (found.firstAccessPending) {
+        const channels = resolveFirstAccessChannels(found, team);
+        setFirstAccessUser(found);
+        setFirstAccessChannel(channels[0]?.channel || 'email');
+        setFirstAccessChallengeToken('');
+        setFirstAccessCode('');
+        setFirstAccessVerifiedProof('');
+        setFirstAccessVerifiedAtIso('');
+        setFirstAccessNewPassword('');
+        setFirstAccessConfirmPassword('');
+        setFirstAccessDeliveryState({ status: 'idle', detail: '' });
+        setPassword('');
+        setMode('first_access_onboarding');
+        return;
+      }
 
       if (found.mustChangePassword) {
         setForcedUser(found);
@@ -549,11 +627,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+  const handleRegisterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     clearFeedback();
 
-    const useManualCompany = regCompanyId === '__other__' || externalCompanies.length === 0;
     const validation = validateSelfRegistrationInput({
       nome: regNome,
       cpf: regCpf,
@@ -561,16 +638,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       telefone: regTelefone,
       cargo: regCargo,
       username: regUsername,
-      password: regPassword,
-      confirmPassword: regConfirmPassword,
-      empresaId: useManualCompany ? undefined : regCompanyId,
-      empresaNome: useManualCompany ? regCompanyName : undefined,
-      empresaCnpj: useManualCompany ? regCompanyCnpj : undefined,
-      papelSugerido: regRole,
+      empresaInformada: regCompanyName,
+      requirePassword: false,
       authUsers: users,
       team,
       portalRequests,
-      clients,
     });
 
     if (!validation.ok) {
@@ -579,36 +651,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
 
     if (!onRegisterNewUserRequest) {
-      setError('O cadastro de novos usuários está temporariamente indisponível.');
+      setError('A solicitação de cadastro está temporariamente indisponível.');
       return;
     }
 
     setLoading(true);
     try {
-      const { salt, h } = await createSaltedCredentials(regPassword);
       const protocol = generateExternalUserRequestProtocol(portalRequests);
+      const createdEvent = buildPortalRequestEvent({
+        tipo: 'solicitacao_criada',
+        ator: validation.data.nome,
+        descricao: `Solicitação pública enviada para o Portal do Cliente (empresa informada como referência: "${validation.data.empresaInformada}").`,
+        statusNovo: 'pendente',
+      });
+
       const newRequest: PortalRequest = {
         id: uid(),
         protocolo: protocol,
         tipoSolicitacao: 'usuario_externo',
+        categoriaSolicitacao: 'portal_cliente_cadastro',
         nome: validation.data.nome,
         doc: validation.data.cpfFormatted,
         loginDesejado: validation.data.username,
         cargo: validation.data.cargo,
         email: validation.data.email,
         tel: validation.data.telefoneFormatted,
-        empresa: validation.data.empresaNome,
-        empresaDoc: validation.data.empresaDoc || undefined,
-        cli: validation.data.empresaId,
-        empresaOrigemLinkId: validation.data.empresaId,
-        papelSugerido: validation.data.papelSugerido,
-        allowedModulesSugeridos:
-          DEFAULT_MODULES_BY_ROLE[validation.data.papelSugerido] ||
-          DEFAULT_MODULES_BY_ROLE.basico,
-        passwordSalt: salt,
-        passwordHash: h,
+        empresa: validation.data.empresaInformada,
+        empresaInformada: validation.data.empresaInformada,
+        papelSugerido: 'basico',
         status: 'pendente',
         criado: todayIso(),
+        historicoEventos: [createdEvent],
         perm: { ...DEFAULT_PERMISSIONS },
       };
 
@@ -622,10 +695,236 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         protocol: outcome.protocol,
         username: validation.data.username,
         cpf: validation.data.cpfFormatted,
-        companyName: validation.data.empresaNome,
+        companyName: validation.data.empresaInformada,
       });
-      setRegPassword('');
-      setRegConfirmPassword('');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCompLookup = (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    setCompDoneProto('');
+    const found = findComplementaryRequestByProtocolAndCpf(portalRequests, compProtocol, compCpf);
+    if (!found) {
+      setCompFound(null);
+      setError(
+        'Solicitação não encontrada. Verifique o número do protocolo e o CPF cadastrados.',
+      );
+      return;
+    }
+    setCompFound(found);
+    setCompNome(found.nome || '');
+    setCompTel(found.tel || '');
+    setCompEmail(found.email || '');
+    setCompLogin(found.loginDesejado || '');
+    setCompCargo(found.cargo || '');
+    setCompEmpresa(found.empresaInformada || found.empresa || '');
+    setCompNote('');
+  };
+
+  const handleCompSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!compFound || !onUpdatePortalRequest) return;
+    const res = resubmitExternalRequestComplementation({
+      protocolo: compFound.protocolo || compProtocol,
+      cpf: compCpf || compFound.doc,
+      nome: compNome,
+      telefone: compTel,
+      email: compEmail,
+      username: compLogin,
+      cargo: compCargo,
+      empresaInformada: compEmpresa,
+      observacaoSolicitante: compNote,
+      authUsers: users,
+      team,
+      portalRequests,
+    });
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    onUpdatePortalRequest(res.updatedRequest);
+    setCompFound(res.updatedRequest);
+    setCompDoneProto(res.updatedRequest.protocolo || compProtocol);
+    setInfoMsg(
+      `Complementação da solicitação ${res.updatedRequest.protocolo} reenviada para nova análise do Auditor Master.`,
+    );
+  };
+
+  const handleFirstAccessSendCode = async () => {
+    clearFeedback();
+    if (!firstAccessUser) return;
+    const selectedOpt = firstAccessChannels.find((c) => c.channel === firstAccessChannel);
+    if (!selectedOpt) {
+      setError(
+        'Nenhum canal de contato válido (celular ou e-mail) está cadastrado nesta conta. Solicite atualização ao Auditor Master.',
+      );
+      return;
+    }
+    if (firstAccessCooldownSec > 0) return;
+
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/first-access/send-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: firstAccessUser.id,
+          userName: firstAccessUser.nome,
+          channel: selectedOpt.channel,
+          destination: selectedOpt.destination,
+          officeName: officeName || 'APEX Inteligência Empresarial',
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        delivered?: boolean;
+        deliveryStatus?: 'sent' | 'provider_unconfigured' | 'failed';
+        detail?: string;
+        maskedDestination?: string;
+        resendCooldownSec?: number;
+        retryAfterSec?: number;
+        challengeToken?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.ok) {
+        if (data.retryAfterSec) {
+          setFirstAccessCooldownSec(data.retryAfterSec);
+        }
+        setError(data.error || 'Não foi possível enviar o código de verificação.');
+        return;
+      }
+
+      setFirstAccessCooldownSec(data.resendCooldownSec || 60);
+
+      if (data.delivered && data.challengeToken) {
+        setFirstAccessChallengeToken(data.challengeToken);
+        setFirstAccessCode('');
+        setFirstAccessDeliveryState({
+          status: 'sent',
+          detail:
+            data.detail ||
+            `Código de 6 dígitos enviado para ${data.maskedDestination || selectedOpt.maskedDestination}. Válido por 10 minutos.`,
+          maskedDestination: data.maskedDestination || selectedOpt.maskedDestination,
+        });
+      } else {
+        setFirstAccessChallengeToken('');
+        setFirstAccessDeliveryState({
+          status: data.deliveryStatus || 'provider_unconfigured',
+          detail:
+            data.detail ||
+            'Provedor externo de envio não está configurado neste ambiente. Nenhum código foi simulado.',
+          maskedDestination: data.maskedDestination || selectedOpt.maskedDestination,
+        });
+      }
+    } catch {
+      setError('Falha de comunicação ao solicitar envio do código de verificação.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFirstAccessVerifyCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!firstAccessUser || !firstAccessChallengeToken) {
+      setError('Solicite primeiro o envio de um código de verificação válido.');
+      return;
+    }
+    const selectedOpt = firstAccessChannels.find((c) => c.channel === firstAccessChannel);
+    if (!selectedOpt) return;
+
+    const cleanCode = firstAccessCode.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Informe o código de 6 dígitos recebido para confirmar sua identidade.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/first-access/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: firstAccessUser.id,
+          channel: selectedOpt.channel,
+          destination: selectedOpt.destination,
+          challengeToken: firstAccessChallengeToken,
+          code: cleanCode,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        verified?: boolean;
+        verificationProof?: string;
+        verifiedAtIso?: string;
+        locked?: boolean;
+        error?: string;
+      };
+
+      if (!response.ok || !data.ok || !data.verified || !data.verificationProof) {
+        if (data.locked) {
+          setFirstAccessChallengeToken('');
+          setFirstAccessCode('');
+        }
+        setError(data.error || 'Código inválido ou expirado.');
+        return;
+      }
+
+      setFirstAccessVerifiedProof(data.verificationProof);
+      setFirstAccessVerifiedAtIso(data.verifiedAtIso || new Date().toISOString());
+      setInfoMsg(
+        'Identidade confirmada com sucesso! Agora crie sua nova senha pessoal para liberar o Portal do Cliente.',
+      );
+    } catch {
+      setError('Não foi possível validar o código de verificação. Tente novamente.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFirstAccessPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (!firstAccessUser || !firstAccessVerifiedProof) {
+      setError('Confirme sua identidade por SMS ou e-mail antes de alterar sua senha.');
+      return;
+    }
+    const evalRes = validateNewStrongPassword(firstAccessNewPassword, firstAccessConfirmPassword);
+    if (!evalRes.ok) {
+      setError(evalRes.error || 'A nova senha não atende aos requisitos mínimos de segurança.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const creds = await createSaltedCredentials(firstAccessNewPassword);
+      const nowIso = new Date().toISOString();
+      const updatedUser: LocalUser = {
+        ...firstAccessUser,
+        salt: creds.salt,
+        h: creds.h,
+        mustChangePassword: false,
+        firstAccessPending: false,
+        firstAccessVerifiedAtIso: firstAccessVerifiedAtIso || nowIso,
+        firstAccessChannel,
+        passwordChangedAtIso: nowIso,
+      };
+      onCompletePasswordReset(firstAccessUser.id, creds, {
+        source: 'first_access_onboarding',
+        channel: firstAccessChannel,
+        verifiedAtIso: firstAccessVerifiedAtIso || nowIso,
+      });
+      setFirstAccessUser(null);
+      setFirstAccessVerifiedProof('');
+      setFirstAccessChallengeToken('');
+      setFirstAccessNewPassword('');
+      setFirstAccessConfirmPassword('');
+      onLoginSuccess(updatedUser);
     } finally {
       setLoading(false);
     }
@@ -635,12 +934,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     e.preventDefault();
     clearFeedback();
     if (!forcedUser) return;
-    if (forcedNewPassword.length < 6) {
-      setError('A nova senha deve conter no mínimo 6 caracteres.');
-      return;
-    }
-    if (forcedNewPassword !== forcedConfirmPassword) {
-      setError('A confirmação da nova senha não confere.');
+    const evalRes = validateNewStrongPassword(forcedNewPassword, forcedConfirmPassword);
+    if (!evalRes.ok) {
+      setError(evalRes.error || 'A nova senha não atende aos requisitos mínimos.');
       return;
     }
     setLoading(true);
@@ -651,6 +947,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         salt: creds.salt,
         h: creds.h,
         mustChangePassword: false,
+        firstAccessPending: false,
+        passwordChangedAtIso: new Date().toISOString(),
       };
       onCompletePasswordReset(forcedUser.id, creds, { source: 'forced_change' });
       setForcedUser(null);
@@ -858,6 +1156,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         subtitle: 'Crie a conta principal do escritório para iniciar.',
       };
     }
+    if (mode === 'first_access_onboarding') {
+      return {
+        title: FIRST_ACCESS_WELCOME_TITLE,
+        subtitle: FIRST_ACCESS_WELCOME_BODY,
+      };
+    }
     if (mode === 'force_change_password') {
       return {
         title: 'Definir nova senha',
@@ -866,8 +1170,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
     if (mode === 'register') {
       return {
-        title: 'Solicitar cadastro',
-        subtitle: 'Preencha seus dados para liberação e vínculo pelo Administrador Master.',
+        title: PORTAL_CLIENT_REQUEST_LABEL,
+        subtitle:
+          'Envie sua solicitação ou complemente um pedido existente. A liberação e o vínculo empresarial são feitos exclusivamente pelo Auditor Master.',
       };
     }
     if (mode === 'recover') {
@@ -899,6 +1204,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     (mode === 'register' ||
       mode === 'recover' ||
       mode === 'request_revocation' ||
+      mode === 'first_access_onboarding' ||
       mode === 'two_factor');
 
   return (
@@ -1337,329 +1643,433 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </form>
                 )}
 
-                {/* ==================== TAB 2: CADASTRAR ==================== */}
+                {/* ==================== TAB 2: CADASTRAR / COMPLEMENTAR ==================== */}
                 {!isSetup && mode === 'register' && (
-                  <>
-                    {regSuccess ? (
-                      <div data-testid="register-success-panel" className="space-y-4">
-                        <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 space-y-2.5">
-                          <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-sm">
-                            <CheckCircle2 className="h-5 w-5 shrink-0" />
-                            <span>Cadastro enviado para aprovação</span>
-                          </div>
-                          <p className="text-xs text-emerald-900/90 dark:text-emerald-200/90 leading-relaxed">
-                            Seu protocolo é{' '}
-                            <strong className="font-mono tabular-nums">{regSuccess.protocol}</strong>. O{' '}
-                            <strong>Auditor Master</strong> validará seu vínculo com{' '}
-                            <strong>{regSuccess.companyName}</strong> e liberará as permissões do seu perfil.
-                          </p>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-emerald-200/80 dark:border-emerald-800/60 text-xs">
-                            <div>
-                              <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
-                                Nome de usuário
-                              </span>
-                              <strong className="text-emerald-950 dark:text-emerald-100">
-                                {regSuccess.username}
-                              </strong>
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#EEF2F8] dark:bg-[#091529] p-1">
+                      <button
+                        type="button"
+                        data-testid="login-reg-tab-nova"
+                        onClick={() => {
+                          setRegSubTab('nova');
+                          clearFeedback();
+                        }}
+                        className={`rounded-lg py-2 px-2.5 text-xs font-bold transition cursor-pointer ${
+                          regSubTab === 'nova'
+                            ? 'bg-[#0B1F3A] text-white dark:bg-[#C89B3C] dark:text-[#0B1F3A]'
+                            : 'text-[#4A5E7A] dark:text-[#9DB2CE]'
+                        }`}
+                      >
+                        Nova solicitação
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="login-reg-tab-complementar"
+                        onClick={() => {
+                          setRegSubTab('complementar');
+                          clearFeedback();
+                        }}
+                        className={`inline-flex items-center justify-center gap-1 rounded-lg py-2 px-2.5 text-xs font-bold transition cursor-pointer ${
+                          regSubTab === 'complementar'
+                            ? 'bg-[#0B1F3A] text-white dark:bg-[#C89B3C] dark:text-[#0B1F3A]'
+                            : 'text-[#4A5E7A] dark:text-[#9DB2CE]'
+                        }`}
+                      >
+                        <FileEdit className="h-3.5 w-3.5" />
+                        <span>Complementar / Acompanhar</span>
+                      </button>
+                    </div>
+
+                    {regSubTab === 'nova' ? (
+                      regSuccess ? (
+                        <div data-testid="register-success-panel" className="space-y-4">
+                          <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/35 p-4 space-y-2.5">
+                            <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-sm">
+                              <CheckCircle2 className="h-5 w-5 shrink-0" />
+                              <span>Solicitação enviada ao Auditor Master</span>
                             </div>
-                            <div>
-                              <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
-                                CPF vinculado
-                              </span>
-                              <strong className="font-mono tabular-nums text-emerald-950 dark:text-emerald-100">
-                                {regSuccess.cpf}
-                              </strong>
-                            </div>
-                          </div>
-                          <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/85 pt-1">
-                            Assim que liberado, você poderá entrar utilizando seu nome de usuário ou CPF e a senha cadastrada.
-                          </p>
-                        </div>
-
-                        <button
-                          type="button"
-                          data-testid="register-back-to-login-btn"
-                          onClick={() => {
-                            setLoginIdentifier(regSuccess.username);
-                            switchMode('login');
-                          }}
-                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
-                        >
-                          Voltar para o login
-                        </button>
-                      </div>
-                    ) : (
-                      <form onSubmit={handleRegisterSubmit} className="space-y-4">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                          <div className="sm:col-span-2">
-                            <label htmlFor="reg-nome" className={LABEL_CLASS}>
-                              Nome completo *
-                            </label>
-                            <input
-                              id="reg-nome"
-                              data-testid="register-name-input"
-                              type="text"
-                              value={regNome}
-                              onChange={(e) => setRegNome(e.target.value)}
-                              placeholder="Ex.: Juliana Souza"
-                              className={INPUT_CLASS}
-                              autoComplete="name"
-                              required
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-cpf" className={LABEL_CLASS}>
-                              CPF *
-                            </label>
-                            <input
-                              id="reg-cpf"
-                              data-testid="register-cpf-input"
-                              type="text"
-                              inputMode="numeric"
-                              value={regCpf}
-                              onChange={(e) => setRegCpf(formatCpf(e.target.value))}
-                              placeholder="000.000.000-00"
-                              className={`${INPUT_CLASS} font-mono tabular-nums`}
-                              maxLength={14}
-                              required
-                            />
-                            {regCpfStatus === 'valid' && (
-                              <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1">
-                                CPF válido
-                              </p>
-                            )}
-                            {regCpfStatus === 'invalid' && (
-                              <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1">
-                                CPF inválido
-                              </p>
-                            )}
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-username" className={LABEL_CLASS}>
-                              Nome de usuário desejado *
-                            </label>
-                            <input
-                              id="reg-username"
-                              data-testid="register-username-input"
-                              type="text"
-                              value={regUsername}
-                              onChange={(e) =>
-                                setRegUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))
-                              }
-                              placeholder="Ex.: juliana.souza"
-                              className={INPUT_CLASS}
-                              autoComplete="username"
-                              required
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-email" className={LABEL_CLASS}>
-                              E-mail *
-                            </label>
-                            <input
-                              id="reg-email"
-                              data-testid="register-email-input"
-                              type="email"
-                              value={regEmail}
-                              onChange={(e) => setRegEmail(e.target.value)}
-                              placeholder="usuario@empresa.com.br"
-                              className={INPUT_CLASS}
-                              autoComplete="email"
-                              required
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-phone" className={LABEL_CLASS}>
-                              Celular / WhatsApp
-                            </label>
-                            <input
-                              id="reg-phone"
-                              data-testid="register-phone-input"
-                              type="tel"
-                              value={regTelefone}
-                              onChange={(e) => setRegTelefone(formatBrPhoneInput(e.target.value))}
-                              placeholder="(11) 99999-0000"
-                              className={`${INPUT_CLASS} font-mono tabular-nums`}
-                              autoComplete="tel"
-                            />
-                          </div>
-
-                          <div className="sm:col-span-2">
-                            <label htmlFor="reg-company" className={LABEL_CLASS}>
-                              Empresa vinculada *
-                            </label>
-                            {externalCompanies.length > 0 ? (
-                              <select
-                                id="reg-company"
-                                data-testid="register-company-select"
-                                value={regCompanyId}
-                                onChange={(e) => setRegCompanyId(e.target.value)}
-                                className={INPUT_CLASS}
+                            <p className="text-xs text-emerald-900/90 dark:text-emerald-200/90 leading-relaxed">
+                              Protocolo:{' '}
+                              <strong
+                                data-testid="register-success-protocol"
+                                className="font-mono tabular-nums"
                               >
-                                {externalCompanies.map((company) => (
-                                  <option key={company.id} value={company.id}>
-                                    {company.nome}
-                                    {company.doc ? ` — ${company.doc}` : ''}
-                                  </option>
-                                ))}
-                                <option value="__other__">
-                                  Outra empresa (informar nome e CNPJ)
-                                </option>
-                              </select>
-                            ) : (
+                                {regSuccess.protocol}
+                              </strong>
+                              . Seu pedido foi encaminhado para <strong>Liberações Externas</strong>{' '}
+                              e permanece bloqueado até análise e vínculo à empresa pelo{' '}
+                              <strong>Auditor Master</strong>.
+                            </p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-emerald-200/80 dark:border-emerald-800/60 text-xs">
+                              <div>
+                                <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
+                                  Usuário solicitado
+                                </span>
+                                <strong className="font-mono text-emerald-950 dark:text-emerald-100">
+                                  {regSuccess.username}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
+                                  CPF informado
+                                </span>
+                                <strong className="font-mono tabular-nums text-emerald-950 dark:text-emerald-100">
+                                  {regSuccess.cpf}
+                                </strong>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <span className="text-emerald-800/70 dark:text-emerald-300/70 block">
+                                  Empresa informada (referência)
+                                </span>
+                                <strong className="text-emerald-950 dark:text-emerald-100">
+                                  {regSuccess.companyName}
+                                </strong>
+                              </div>
+                            </div>
+                            <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/85 pt-1">
+                              Após a aprovação, no primeiro acesso você confirmará sua identidade
+                              por SMS ou e-mail e criará sua nova senha pessoal.
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            data-testid="register-back-to-login-btn"
+                            onClick={() => {
+                              setLoginIdentifier(regSuccess.username);
+                              switchMode('login');
+                            }}
+                            className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition cursor-pointer"
+                          >
+                            Voltar para o login
+                          </button>
+                        </div>
+                      ) : (
+                        <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                            <div className="sm:col-span-2">
+                              <label htmlFor="reg-nome" className={LABEL_CLASS}>
+                                Nome completo *
+                              </label>
+                              <input
+                                id="reg-nome"
+                                data-testid="register-name-input"
+                                type="text"
+                                value={regNome}
+                                onChange={(e) => setRegNome(e.target.value)}
+                                placeholder="Ex.: Juliana Souza"
+                                className={INPUT_CLASS}
+                                autoComplete="name"
+                                required
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="reg-cpf" className={LABEL_CLASS}>
+                                CPF *
+                              </label>
+                              <input
+                                id="reg-cpf"
+                                data-testid="register-cpf-input"
+                                type="text"
+                                inputMode="numeric"
+                                value={regCpf}
+                                onChange={(e) => setRegCpf(formatCpf(e.target.value))}
+                                placeholder="000.000.000-00"
+                                className={`${INPUT_CLASS} font-mono tabular-nums`}
+                                maxLength={14}
+                                required
+                              />
+                              {regCpfStatus === 'valid' && (
+                                <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-1">
+                                  CPF válido
+                                </p>
+                              )}
+                              {regCpfStatus === 'invalid' && (
+                                <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1">
+                                  CPF inválido
+                                </p>
+                              )}
+                            </div>
+
+                            <div>
+                              <label htmlFor="reg-username" className={LABEL_CLASS}>
+                                Nome de usuário desejado *
+                              </label>
+                              <input
+                                id="reg-username"
+                                data-testid="register-username-input"
+                                type="text"
+                                value={regUsername}
+                                onChange={(e) =>
+                                  setRegUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                                }
+                                placeholder="Ex.: juliana.souza"
+                                className={INPUT_CLASS}
+                                autoComplete="username"
+                                required
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="reg-phone" className={LABEL_CLASS}>
+                                Celular (com DDD) *
+                              </label>
+                              <input
+                                id="reg-phone"
+                                data-testid="register-phone-input"
+                                type="tel"
+                                value={regTelefone}
+                                onChange={(e) => setRegTelefone(formatBrPhoneInput(e.target.value))}
+                                placeholder="(11) 99999-0000"
+                                className={`${INPUT_CLASS} font-mono tabular-nums`}
+                                autoComplete="tel"
+                                required
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="reg-email" className={LABEL_CLASS}>
+                                E-mail *
+                              </label>
+                              <input
+                                id="reg-email"
+                                data-testid="register-email-input"
+                                type="email"
+                                value={regEmail}
+                                onChange={(e) => setRegEmail(e.target.value)}
+                                placeholder="usuario@empresa.com.br"
+                                className={INPUT_CLASS}
+                                autoComplete="email"
+                                required
+                              />
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label htmlFor="reg-company" className={LABEL_CLASS}>
+                                Nome da empresa à qual deseja solicitar acesso *
+                              </label>
                               <input
                                 id="reg-company"
                                 data-testid="register-company-name-input"
                                 type="text"
                                 value={regCompanyName}
                                 onChange={(e) => setRegCompanyName(e.target.value)}
-                                placeholder="Razão social ou nome da empresa"
+                                placeholder="Digite o nome ou razão social da sua empresa"
                                 className={INPUT_CLASS}
                                 required
                               />
-                            )}
-                          </div>
+                              <p className="text-[11px] text-[#4A5E7A] dark:text-[#9DB2CE] mt-1">
+                                Referência livre. A empresa oficial cadastrada no APEX será
+                                pesquisada e vinculada exclusivamente pelo Auditor Master.
+                              </p>
+                            </div>
 
-                          {externalCompanies.length > 0 && regCompanyId === '__other__' && (
-                            <>
-                              <div>
-                                <label htmlFor="reg-company-name" className={LABEL_CLASS}>
-                                  Nome da empresa *
-                                </label>
-                                <input
-                                  id="reg-company-name"
-                                  data-testid="register-company-name-input"
-                                  type="text"
-                                  value={regCompanyName}
-                                  onChange={(e) => setRegCompanyName(e.target.value)}
-                                  placeholder="Razão social da empresa"
-                                  className={INPUT_CLASS}
-                                  required
-                                />
-                              </div>
-                              <div>
-                                <label htmlFor="reg-company-cnpj" className={LABEL_CLASS}>
-                                  CNPJ da empresa (opcional)
-                                </label>
-                                <input
-                                  id="reg-company-cnpj"
-                                  data-testid="register-company-cnpj-input"
-                                  type="text"
-                                  inputMode="numeric"
-                                  value={regCompanyCnpj}
-                                  onChange={(e) => setRegCompanyCnpj(formatCnpj(e.target.value))}
-                                  placeholder="00.000.000/0000-00"
-                                  className={`${INPUT_CLASS} font-mono tabular-nums`}
-                                  maxLength={18}
-                                />
-                              </div>
-                            </>
-                          )}
-
-                          <div>
-                            <label htmlFor="reg-cargo" className={LABEL_CLASS}>
-                              Cargo / Função
-                            </label>
-                            <input
-                              id="reg-cargo"
-                              data-testid="register-role-title-input"
-                              type="text"
-                              value={regCargo}
-                              onChange={(e) => setRegCargo(e.target.value)}
-                              placeholder="Ex.: Financeiro, Sócio, RH"
-                              className={INPUT_CLASS}
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-role" className={LABEL_CLASS}>
-                              Perfil solicitado *
-                            </label>
-                            <select
-                              id="reg-role"
-                              data-testid="register-profile-select"
-                              value={regRole}
-                              onChange={(e) =>
-                                setRegRole(e.target.value as Exclude<UserRole, 'auditor'>)
-                              }
-                              className={INPUT_CLASS}
-                            >
-                              {EXTERNAL_USER_ALLOWED_ROLES.map((opt) => (
-                                <option key={opt.value} value={opt.value}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <div>
-                            <label htmlFor="reg-password" className={LABEL_CLASS}>
-                              Senha pessoal *
-                            </label>
-                            <div className="relative">
+                            <div className="sm:col-span-2">
+                              <label htmlFor="reg-cargo" className={LABEL_CLASS}>
+                                Cargo / Função (opcional)
+                              </label>
                               <input
-                                id="reg-password"
-                                data-testid="register-password-input"
-                                type={showRegPassword ? 'text' : 'password'}
-                                value={regPassword}
-                                onChange={(e) => setRegPassword(e.target.value)}
-                                placeholder="Mínimo 6 caracteres"
-                                className={`${INPUT_CLASS} pr-10`}
-                                autoComplete="new-password"
-                                required
+                                id="reg-cargo"
+                                data-testid="register-role-title-input"
+                                type="text"
+                                value={regCargo}
+                                onChange={(e) => setRegCargo(e.target.value)}
+                                placeholder="Ex.: Financeiro, Sócio, RH"
+                                className={INPUT_CLASS}
                               />
-                              <button
-                                type="button"
-                                onClick={() => setShowRegPassword((prev) => !prev)}
-                                aria-label={showRegPassword ? 'Ocultar senha' : 'Mostrar senha'}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                              >
-                                {showRegPassword ? (
-                                  <EyeOff className="h-4 w-4" />
-                                ) : (
-                                  <Eye className="h-4 w-4" />
-                                )}
-                              </button>
                             </div>
                           </div>
 
-                          <div>
-                            <label htmlFor="reg-confirm-password" className={LABEL_CLASS}>
-                              Confirmar senha *
+                          <button
+                            type="submit"
+                            disabled={loading}
+                            data-testid="register-submit-btn"
+                            className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold uppercase tracking-wide shadow-sm transition disabled:opacity-60 cursor-pointer"
+                          >
+                            <Send className="h-4 w-4" />
+                            <span>{loading ? 'Enviando solicitação...' : 'ENVIAR SOLICITAÇÃO'}</span>
+                          </button>
+                        </form>
+                      )
+                    ) : (
+                      <div className="space-y-4" data-testid="login-reg-complementation-panel">
+                        <form onSubmit={handleCompLookup} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                          <div className="sm:col-span-5">
+                            <label htmlFor="login-comp-proto" className={LABEL_CLASS}>
+                              Protocolo *
                             </label>
                             <input
-                              id="reg-confirm-password"
-                              data-testid="register-confirm-password-input"
-                              type={showRegPassword ? 'text' : 'password'}
-                              value={regConfirmPassword}
-                              onChange={(e) => setRegConfirmPassword(e.target.value)}
-                              placeholder="Repita sua senha"
-                              className={INPUT_CLASS}
-                              autoComplete="new-password"
+                              id="login-comp-proto"
+                              data-testid="login-comp-protocol-input"
+                              type="text"
+                              value={compProtocol}
+                              onChange={(e) => setCompProtocol(e.target.value.toUpperCase())}
+                              placeholder="EXT-202612-001"
+                              className={`${INPUT_CLASS} font-mono`}
                               required
                             />
                           </div>
-                        </div>
+                          <div className="sm:col-span-4">
+                            <label htmlFor="login-comp-cpf" className={LABEL_CLASS}>
+                              CPF *
+                            </label>
+                            <input
+                              id="login-comp-cpf"
+                              data-testid="login-comp-cpf-input"
+                              type="text"
+                              value={compCpf}
+                              onChange={(e) => {
+                                const d = onlyDigits(e.target.value).slice(0, 11);
+                                setCompCpf(d.length === 11 ? formatCpf(d) : e.target.value);
+                              }}
+                              placeholder="000.000.000-00"
+                              className={`${INPUT_CLASS} font-mono`}
+                              required
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            data-testid="login-comp-lookup-btn"
+                            className="sm:col-span-3 min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] text-white px-3 py-2 text-xs font-extrabold cursor-pointer"
+                          >
+                            <Search className="h-3.5 w-3.5" />
+                            <span>Localizar</span>
+                          </button>
+                        </form>
 
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          Por segurança, novos cadastros passam pela aprovação e vinculação empresarial do Auditor Master antes da liberação de acesso.
-                        </p>
+                        {compDoneProto && (
+                          <div
+                            data-testid="login-comp-done-banner"
+                            className="rounded-xl border border-emerald-200 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/35 p-3.5 text-xs text-emerald-900 dark:text-emerald-200"
+                          >
+                            Solicitação original <strong className="font-mono">{compDoneProto}</strong>{' '}
+                            atualizada e reenviada para <strong>Pendente de análise</strong> sem
+                            duplicidade.
+                          </div>
+                        )}
 
-                        <button
-                          type="submit"
-                          disabled={loading}
-                          data-testid="register-submit-btn"
-                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold shadow-sm transition disabled:opacity-60 cursor-pointer"
-                        >
-                          {loading ? 'Enviando cadastro...' : 'Enviar cadastro para liberação'}
-                        </button>
-                      </form>
+                        {compFound && !compDoneProto && (() => {
+                          const st = normalizePortalRequestStatus(compFound.status);
+                          const stMeta = PORTAL_REQUEST_STATUS_META[st];
+                          return (
+                            <div className="rounded-xl border border-[#D8E1EE] dark:border-[#1E3558] bg-[#F7FAFE] dark:bg-[#091529] p-4 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <span className="font-mono font-extrabold text-[#0B1F3A] dark:text-[#E5BD59]">
+                                  {compFound.protocolo} · {compFound.nome}
+                                </span>
+                                <span
+                                  data-testid="login-comp-status-badge"
+                                  className="rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-900 dark:text-amber-200 px-2 py-0.5 text-[11px] font-extrabold"
+                                >
+                                  {stMeta.label}
+                                </span>
+                              </div>
+
+                              {st === 'aguardando_complementacao' ? (
+                                <form onSubmit={handleCompSubmit} className="space-y-3">
+                                  <div className="rounded-lg border border-amber-300/70 bg-amber-50/90 dark:bg-amber-500/10 p-3 text-xs text-amber-950 dark:text-amber-100">
+                                    <strong>Solicitação do Auditor Master:</strong>{' '}
+                                    {compFound.solicitacaoComplementacao ||
+                                      compFound.observacaoMaster}
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                      <label className={LABEL_CLASS}>Nome completo *</label>
+                                      <input
+                                        type="text"
+                                        data-testid="login-comp-edit-name"
+                                        value={compNome}
+                                        onChange={(e) => setCompNome(e.target.value)}
+                                        className={INPUT_CLASS}
+                                        required
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={LABEL_CLASS}>Usuário desejado *</label>
+                                      <input
+                                        type="text"
+                                        data-testid="login-comp-edit-login"
+                                        value={compLogin}
+                                        onChange={(e) =>
+                                          setCompLogin(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                                        }
+                                        className={`${INPUT_CLASS} font-mono`}
+                                        required
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={LABEL_CLASS}>Celular *</label>
+                                      <input
+                                        type="tel"
+                                        data-testid="login-comp-edit-phone"
+                                        value={compTel}
+                                        onChange={(e) =>
+                                          setCompTel(formatBrPhoneInput(e.target.value))
+                                        }
+                                        className={`${INPUT_CLASS} font-mono`}
+                                        required
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className={LABEL_CLASS}>E-mail *</label>
+                                      <input
+                                        type="email"
+                                        data-testid="login-comp-edit-email"
+                                        value={compEmail}
+                                        onChange={(e) => setCompEmail(e.target.value)}
+                                        className={INPUT_CLASS}
+                                        required
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-2">
+                                      <label className={LABEL_CLASS}>
+                                        Nome da empresa à qual deseja solicitar acesso *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        data-testid="login-comp-edit-company"
+                                        value={compEmpresa}
+                                        onChange={(e) => setCompEmpresa(e.target.value)}
+                                        className={INPUT_CLASS}
+                                        required
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-2">
+                                      <label className={LABEL_CLASS}>
+                                        Observação complementar (opcional)
+                                      </label>
+                                      <textarea
+                                        rows={2}
+                                        data-testid="login-comp-edit-note"
+                                        value={compNote}
+                                        onChange={(e) => setCompNote(e.target.value)}
+                                        className={INPUT_CLASS}
+                                      />
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="submit"
+                                    data-testid="login-comp-resubmit-btn"
+                                    className="w-full min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] text-white text-xs font-extrabold uppercase tracking-wide cursor-pointer"
+                                  >
+                                    REENVIAR COMPLEMENTAÇÃO
+                                  </button>
+                                </form>
+                              ) : (
+                                <p className="text-xs text-[#4A5E7A] dark:text-[#9DB2CE]">
+                                  Status atual: <strong>{stMeta.label}</strong>.
+                                  {st === 'indeferido' && compFound.motivoIndeferimento
+                                    ? ` Justificativa: ${compFound.motivoIndeferimento}`
+                                    : ''}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
                     )}
-                  </>
+                  </div>
                 )}
 
                 {/* ==================== ESQUECI MINHA SENHA ==================== */}
@@ -2037,6 +2447,270 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </div>
                 )}
 
+                {/* ==================== FIRST-ACCESS ONBOARDING (SMS / EMAIL + NEW PASSWORD) ==================== */}
+                {!isSetup && mode === 'first_access_onboarding' && firstAccessUser && (
+                  <div className="space-y-5" data-testid="first-access-onboarding-panel">
+                    <div className="rounded-xl border border-[#C89B3C]/45 bg-[#FFFDF7] dark:bg-[#14233D] p-3.5 text-xs space-y-1">
+                      <div className="font-extrabold text-[#0B1F3A] dark:text-[#E5BD59]">
+                        Primeiro acesso — {firstAccessUser.nome}
+                      </div>
+                      <p className="text-[#4A5E7A] dark:text-[#C8D6EA] leading-relaxed">
+                        O acesso ao Portal do Cliente será liberado somente após a confirmação da
+                        sua identidade e definição da sua nova senha pessoal.
+                      </p>
+                    </div>
+
+                    {/* Step 1: Identity confirmation via SMS or Email */}
+                    {!firstAccessVerifiedProof ? (
+                      <div className="space-y-4" data-testid="first-access-step-verify">
+                        <div className="space-y-2">
+                          <div className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A] dark:text-[#E5BD59]">
+                            1. Confirme sua identidade
+                          </div>
+                          {firstAccessChannels.length === 0 ? (
+                            <div className="rounded-xl border border-rose-200 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/35 p-3 text-xs text-rose-800 dark:text-rose-200">
+                              Não há celular ou e-mail válido registrado nesta conta. Solicite a
+                              atualização dos dados de contato ao Auditor Master.
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 gap-2">
+                              {firstAccessChannels.map((opt) => {
+                                const selected = firstAccessChannel === opt.channel;
+                                return (
+                                  <button
+                                    key={opt.channel}
+                                    type="button"
+                                    data-testid={`first-access-channel-${opt.channel}`}
+                                    onClick={() => {
+                                      setFirstAccessChannel(opt.channel);
+                                      setFirstAccessChallengeToken('');
+                                      setFirstAccessCode('');
+                                      setFirstAccessDeliveryState({ status: 'idle', detail: '' });
+                                      clearFeedback();
+                                    }}
+                                    className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition cursor-pointer ${
+                                      selected
+                                        ? 'border-[#C89B3C] bg-[#FFFDF7] dark:bg-[#152542] ring-2 ring-[#C89B3C]/20'
+                                        : 'border-[#CBD7E8] dark:border-[#243B60] bg-white dark:bg-[#0B172A] hover:border-[#C89B3C]/60'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      {opt.channel === 'sms' ? (
+                                        <Smartphone className="h-4 w-4 text-[#C89B3C] shrink-0" />
+                                      ) : (
+                                        <Mail className="h-4 w-4 text-[#C89B3C] shrink-0" />
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-extrabold text-[#0B1F3A] dark:text-white">
+                                          {opt.label}
+                                        </div>
+                                        <div className="text-[11px] font-mono text-[#4A5E7A] dark:text-[#9DB2CE] truncate">
+                                          {opt.maskedDestination}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <span
+                                      className={`h-4 w-4 rounded-full border-2 shrink-0 ${
+                                        selected
+                                          ? 'border-[#C89B3C] bg-[#C89B3C]'
+                                          : 'border-slate-300 dark:border-slate-600'
+                                      }`}
+                                    />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {firstAccessChannels.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={loading || firstAccessCooldownSec > 0}
+                              data-testid="first-access-send-code-btn"
+                              onClick={() => void handleFirstAccessSendCode()}
+                              className="w-full min-h-[44px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] px-4 py-2.5 text-xs font-extrabold uppercase tracking-wide transition disabled:opacity-60 cursor-pointer"
+                            >
+                              {loading
+                                ? 'Enviando código...'
+                                : firstAccessCooldownSec > 0
+                                  ? `Reenviar código em ${firstAccessCooldownSec}s`
+                                  : firstAccessChallengeToken
+                                    ? 'Reenviar código de verificação'
+                                    : 'Enviar código de verificação'}
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Honest delivery feedback (never simulates fake SMS/email delivery) */}
+                        {firstAccessDeliveryState.status === 'provider_unconfigured' && (
+                          <div
+                            data-testid="first-access-provider-unconfigured"
+                            className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3.5 text-xs text-amber-950 dark:text-amber-100 space-y-1.5"
+                          >
+                            <div className="font-extrabold flex items-center gap-1.5">
+                              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                              <span>Provedor externo não configurado neste ambiente</span>
+                            </div>
+                            <p className="leading-relaxed">{firstAccessDeliveryState.detail}</p>
+                            <p className="text-[11px] opacity-90">
+                              Por segurança, o sistema não simula códigos nem libera a alteração de
+                              senha sem validação real do canal escolhido. Tente o outro canal
+                              cadastrado ou solicite ao Administrador Master a configuração do
+                              provedor no servidor.
+                            </p>
+                          </div>
+                        )}
+
+                        {firstAccessDeliveryState.status === 'failed' && (
+                          <div
+                            data-testid="first-access-delivery-failed"
+                            className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:text-rose-200"
+                          >
+                            <strong>Falha no envio:</strong> {firstAccessDeliveryState.detail}
+                          </div>
+                        )}
+
+                        {firstAccessDeliveryState.status === 'sent' && firstAccessChallengeToken && (
+                          <form
+                            onSubmit={handleFirstAccessVerifyCode}
+                            className="space-y-3 pt-2 border-t border-[#E3EAF4] dark:border-[#1E3558]"
+                          >
+                            <div
+                              data-testid="first-access-delivery-sent"
+                              className="rounded-lg border border-emerald-200 dark:border-emerald-700 bg-emerald-50/80 dark:bg-emerald-950/35 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
+                            >
+                              {firstAccessDeliveryState.detail}
+                            </div>
+                            <div>
+                              <label htmlFor="first-access-otp" className={LABEL_CLASS}>
+                                Código de verificação (6 dígitos) *
+                              </label>
+                              <input
+                                id="first-access-otp"
+                                data-testid="first-access-otp-input"
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                value={firstAccessCode}
+                                onChange={(e) =>
+                                  setFirstAccessCode(e.target.value.replace(/\D/g, ''))
+                                }
+                                placeholder="000000"
+                                className={`${INPUT_CLASS} font-mono tracking-[0.35em] text-center text-base font-bold`}
+                                required
+                              />
+                            </div>
+                            <button
+                              type="submit"
+                              disabled={loading}
+                              data-testid="first-access-verify-code-btn"
+                              className="w-full min-h-[44px] rounded-xl bg-teal-600 hover:bg-teal-700 text-white px-4 py-2.5 text-xs font-extrabold uppercase tracking-wide transition disabled:opacity-60 cursor-pointer"
+                            >
+                              {loading ? 'Validando código...' : 'Confirmar identidade'}
+                            </button>
+                          </form>
+                        )}
+
+                        {/* Locked password preview explaining mandatory gating */}
+                        <div
+                          data-testid="first-access-password-locked-notice"
+                          className="rounded-xl border border-dashed border-[#CBD7E8] dark:border-[#243B60] bg-[#F7FAFE] dark:bg-[#091529] px-3.5 py-3 text-[11px] text-[#4A5E7A] dark:text-[#9DB2CE] flex items-center gap-2"
+                        >
+                          <Lock className="h-3.5 w-3.5 shrink-0 text-[#9A6F10] dark:text-[#E5BD59]" />
+                          <span>
+                            <strong>Etapa 2 (Criar nova senha pessoal):</strong> desbloqueada
+                            somente após a validação do código de confirmação acima.
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      /* Step 2: Mandatory new strong personal password (unlocked ONLY after OTP verification) */
+                      <form
+                        onSubmit={handleFirstAccessPasswordSubmit}
+                        data-testid="first-access-step-password"
+                        className="space-y-4"
+                      >
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                          <CheckCircle2 className="h-4 w-4" />
+                          <span>2. Crie sua nova senha pessoal</span>
+                        </div>
+
+                        <div>
+                          <label htmlFor="first-access-new-pass" className={LABEL_CLASS}>
+                            Nova senha *
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="first-access-new-pass"
+                              data-testid="first-access-new-password-input"
+                              type={showFirstAccessPassword ? 'text' : 'password'}
+                              value={firstAccessNewPassword}
+                              onChange={(e) => setFirstAccessNewPassword(e.target.value)}
+                              placeholder="Mínimo 8 caracteres (letras e números)"
+                              className={`${INPUT_CLASS} pr-10`}
+                              autoComplete="new-password"
+                              required
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowFirstAccessPassword((p) => !p)}
+                              aria-label={showFirstAccessPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              {showFirstAccessPassword ? (
+                                <EyeOff className="h-4 w-4" />
+                              ) : (
+                                <Eye className="h-4 w-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label htmlFor="first-access-confirm-pass" className={LABEL_CLASS}>
+                            Confirmar nova senha *
+                          </label>
+                          <input
+                            id="first-access-confirm-pass"
+                            data-testid="first-access-confirm-password-input"
+                            type={showFirstAccessPassword ? 'text' : 'password'}
+                            value={firstAccessConfirmPassword}
+                            onChange={(e) => setFirstAccessConfirmPassword(e.target.value)}
+                            placeholder="Repita sua nova senha"
+                            className={INPUT_CLASS}
+                            autoComplete="new-password"
+                            required
+                          />
+                        </div>
+
+                        <div className="rounded-xl border border-[#DCE5F2] dark:border-[#1E3558] bg-[#F7FAFE] dark:bg-[#091529] p-3 text-[11px] space-y-1">
+                          <div className={firstAccessPasswordEval.checks.minLength ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                            {firstAccessPasswordEval.checks.minLength ? '✓' : '○'} Mínimo de 8 caracteres
+                          </div>
+                          <div className={firstAccessPasswordEval.checks.hasLetter && firstAccessPasswordEval.checks.hasNumber ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                            {firstAccessPasswordEval.checks.hasLetter && firstAccessPasswordEval.checks.hasNumber ? '✓' : '○'} Contém letras e números
+                          </div>
+                          <div className={firstAccessPasswordEval.checks.notDefault ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-rose-600 font-semibold'}>
+                            {firstAccessPasswordEval.checks.notDefault ? '✓' : '✕'} Diferente da senha inicial padrão (123456)
+                          </div>
+                          <div className={firstAccessPasswordEval.checks.matches ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                            {firstAccessPasswordEval.checks.matches ? '✓' : '○'} Confirmação idêntica
+                          </div>
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={loading || !firstAccessPasswordEval.ok}
+                          data-testid="first-access-save-password-btn"
+                          className="w-full min-h-[46px] rounded-xl bg-[#0B1F3A] hover:bg-[#132E54] dark:bg-[#C89B3C] dark:hover:bg-[#D4AF37] text-white dark:text-[#0B1F3A] py-2.5 px-4 text-sm font-extrabold transition disabled:opacity-60 cursor-pointer"
+                        >
+                          {loading ? 'Salvando nova senha...' : 'Salvar nova senha e acessar o portal'}
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
+
                 {/* ==================== FORCED PASSWORD CHANGE ==================== */}
                 {!isSetup && mode === 'force_change_password' && forcedUser && (
                   <form onSubmit={handleForcedPasswordSubmit} className="space-y-4">
@@ -2054,7 +2728,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         type="password"
                         value={forcedNewPassword}
                         onChange={(e) => setForcedNewPassword(e.target.value)}
-                        placeholder="Mínimo 6 caracteres"
+                        placeholder="Mínimo 8 caracteres (letras e números)"
                         className={INPUT_CLASS}
                         autoComplete="new-password"
                         required

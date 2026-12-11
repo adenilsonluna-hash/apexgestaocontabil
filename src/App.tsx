@@ -328,7 +328,9 @@ export default function App() {
     if (!key) return null;
     if (users.length === 0 && key === 'demo') return DEMO_USER;
     const found = users.find((u) => u.user === key) || null;
-    if (!found || found.ativo === false || found.mustChangePassword) return null;
+    if (!found || found.ativo === false || found.mustChangePassword || found.firstAccessPending) {
+      return null;
+    }
     return found;
   });
 
@@ -1687,6 +1689,12 @@ export default function App() {
       notify('Este usuário está desativado. Solicite reativação ao Auditor Master.');
       return;
     }
+    if (user.firstAccessPending || user.mustChangePassword) {
+      notify(
+        'Finalize a confirmação de identidade e a criação da sua nova senha pessoal antes de acessar o portal.',
+      );
+      return;
+    }
 
     const binding = resolveUserCompanyBinding(
       matched || user,
@@ -1773,12 +1781,42 @@ export default function App() {
     return { ok: true, protocol: req.protocolo || 'EXT' };
   };
 
+  const handleUpdatePortalRequest = (updatedReq: PortalRequest) => {
+    markLocalStateUserEdited();
+    setState((prev) => ({
+      ...prev,
+      portalRequests: prev.portalRequests.map((r) =>
+        r.id === updatedReq.id ? updatedReq : r,
+      ),
+      audit: [
+        ...prev.audit,
+        {
+          id: uid(),
+          q: updatedReq.nome,
+          a: `Reenviou dados complementares da solicitação ${updatedReq.protocolo || updatedReq.id} (retornou para Pendente de análise)`,
+          t: Date.now(),
+          empresaNome: updatedReq.empresaInformada || updatedReq.empresa,
+        },
+      ].slice(-300),
+    }));
+    setUserMutationVersion((v) => v + 1);
+    notify(
+      `Complementação da solicitação ${updatedReq.protocolo || ''} reenviada ao Auditor Master.`,
+      true,
+    );
+  };
+
   const handleCompletePasswordReset = (
     userId: string,
     newPasswordHash: { salt: string; h: string },
-    context: { source: 'recovery_channel' | 'forced_change'; channel?: 'email' | 'phone' },
+    context: {
+      source: 'recovery_channel' | 'forced_change' | 'first_access_onboarding';
+      channel?: 'email' | 'phone' | 'sms';
+      verifiedAtIso?: string;
+    },
   ) => {
     markLocalStateUserEdited();
+    const nowIso = new Date().toISOString();
     let targetUser: LocalUser | undefined;
     setAuthUsers((prev) => {
       const next = prev.map((u) => {
@@ -1788,6 +1826,14 @@ export default function App() {
           salt: newPasswordHash.salt,
           h: newPasswordHash.h,
           mustChangePassword: false,
+          firstAccessPending: false,
+          passwordChangedAtIso: nowIso,
+          ...(context.source === 'first_access_onboarding'
+            ? {
+                firstAccessVerifiedAtIso: context.verifiedAtIso || nowIso,
+                firstAccessChannel: context.channel === 'sms' ? 'sms' : 'email',
+              }
+            : {}),
         };
         return targetUser;
       });
@@ -1807,9 +1853,13 @@ export default function App() {
       stateRef.current.config.prest.nome,
     );
     const actionText =
-      context.source === 'forced_change'
-        ? 'Definiu nova senha pessoal após revogação autorizada pelo Auditor Master'
-        : `Redefiniu a própria senha via código enviado ao ${context.channel === 'phone' ? 'celular' : 'e-mail'} cadastrado`;
+      context.source === 'first_access_onboarding'
+        ? `Confirmou identidade no primeiro acesso via ${
+            context.channel === 'sms' ? 'SMS' : 'e-mail'
+          } e criou nova senha pessoal (senha inicial invalidada)`
+        : context.source === 'forced_change'
+          ? 'Definiu nova senha pessoal após revogação autorizada pelo Auditor Master'
+          : `Redefiniu a própria senha via código enviado ao ${context.channel === 'phone' ? 'celular' : 'e-mail'} cadastrado`;
 
     setState((prev) => ({
       ...prev,
@@ -2032,8 +2082,6 @@ export default function App() {
           <PortalRegistrationScreen
             state={state}
             authUsers={authUsers}
-            lockedCompany={validation.client}
-            invalidCompanyReason={!validation.allowed ? validation.reason : undefined}
             themeMode={themeMode}
             onCycleTheme={handleCycleTheme}
             onRegisterRequest={(req) => {
@@ -2042,10 +2090,11 @@ export default function App() {
                   ...prev,
                   portalRequests: [req, ...prev.portalRequests],
                 }),
-                `Novo cadastro de usuário externo pelo link do portal (${req.empresa} — ${req.nome} / ${req.loginDesejado || req.email})`,
-                { empresaId: req.cli || req.empresaOrigemLinkId, empresaNome: req.empresa },
+                `Nova Solicitação de Cadastro de Usuário – Portal do Cliente (${req.protocolo || req.id}: ${req.nome} / referência "${req.empresaInformada || req.empresa}")`,
+                { empresaNome: req.empresaInformada || req.empresa },
               );
             }}
+            onUpdateRequest={handleUpdatePortalRequest}
             onDismissToOffice={handleDismissExternalPortal}
             onNotify={notify}
           />
@@ -2271,6 +2320,7 @@ export default function App() {
           onCompletePasswordReset={handleCompletePasswordReset}
           onRequestPasswordRevocation={handleRequestPasswordRevocation}
           onRegisterNewUserRequest={handleRegisterNewUserRequest}
+          onUpdatePortalRequest={handleUpdatePortalRequest}
           onImportInitialSnapshot={async (fileName, rawText) => {
             const parsed = parseVercelSnapshotOrBackup(rawText);
             if (!parsed.ok) {
@@ -2435,6 +2485,7 @@ export default function App() {
             <PortalPreview
               client={simulatedClient}
               state={isolatePortalAppState(state, simulatedClient.id)}
+              actorName={activeActorLabel}
               onPreviewFile={setPreviewTarget}
               onUploadFiles={handlePortalClientUpload}
               onDeleteUpload={handleDeletePortalUpload}

@@ -243,7 +243,7 @@ test('resolveUserRecoveryProfile finds legacy user by CPF and prioritizes email 
   assert.deepEqual(profile.availableChannels, ['email', 'phone']);
 });
 
-test('validateSelfRegistrationInput enforces valid unique CPF, unique username, email, password, and blocks role escalation', () => {
+test('validateSelfRegistrationInput enforces valid unique CPF, unique username, email, phone, open company name, and blocks role escalation', () => {
   const pendingReqs: PortalRequest[] = [
     {
       id: 'req-1',
@@ -253,8 +253,9 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
       doc: '987.654.321-00',
       loginDesejado: 'pedro.pendente',
       email: 'pedro@alfa.com.br',
-      tel: '',
+      tel: '(11) 97777-6666',
       empresa: 'Alfa Comércio Ltda.',
+      empresaInformada: 'Alfa Comércio Ltda.',
       status: 'pendente',
       criado: '2026-12-10',
       perm: {
@@ -273,10 +274,9 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
     nome: 'Juliana Silva',
     cpf: '111.111.111-11',
     email: 'juliana@alfa.com.br',
+    telefone: '11988887777',
     username: 'juliana',
-    password: 'Password123',
-    confirmPassword: 'Password123',
-    empresaId: 'cli-alfa',
+    empresaInformada: 'Alfa Comércio Ltda.',
     authUsers: sampleAuthUsers,
     team: sampleTeam,
     portalRequests: pendingReqs,
@@ -289,10 +289,9 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
     nome: 'Outro Mario',
     cpf: '52998224725',
     email: 'outro@alfa.com.br',
+    telefone: '11988887777',
     username: 'outromario',
-    password: 'Password123',
-    confirmPassword: 'Password123',
-    empresaId: 'cli-alfa',
+    empresaInformada: 'Alfa Comércio Ltda.',
     authUsers: sampleAuthUsers,
     team: sampleTeam,
     portalRequests: pendingReqs,
@@ -305,10 +304,9 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
     nome: 'Juliana Silva',
     cpf: '39053344705',
     email: 'juliana@alfa.com.br',
+    telefone: '11988887777',
     username: 'mario',
-    password: 'Password123',
-    confirmPassword: 'Password123',
-    empresaId: 'cli-alfa',
+    empresaInformada: 'Alfa Comércio Ltda.',
     authUsers: sampleAuthUsers,
     team: sampleTeam,
     portalRequests: pendingReqs,
@@ -316,16 +314,44 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
   });
   assert.equal(dupUser.ok, false);
 
-  // Valid registration — attempting 'auditor' escalation must safely coerce to 'basico'
+  // Missing valid phone is rejected (needed for SMS identity confirmation)
+  const missingPhone = validateSelfRegistrationInput({
+    nome: 'Juliana Silva',
+    cpf: '39053344705',
+    email: 'juliana@alfa.com.br',
+    telefone: '',
+    username: 'juliana.silva',
+    empresaInformada: 'Alfa Comércio Ltda.',
+    authUsers: sampleAuthUsers,
+    team: sampleTeam,
+    portalRequests: pendingReqs,
+    clients: sampleClients,
+  });
+  assert.equal(missingPhone.ok, false);
+
+  // Missing open company name is rejected
+  const missingCompany = validateSelfRegistrationInput({
+    nome: 'Juliana Silva',
+    cpf: '39053344705',
+    email: 'juliana@alfa.com.br',
+    telefone: '11988887777',
+    username: 'juliana.silva',
+    empresaInformada: '  ',
+    authUsers: sampleAuthUsers,
+    team: sampleTeam,
+    portalRequests: pendingReqs,
+    clients: sampleClients,
+  });
+  assert.equal(missingCompany.ok, false);
+
+  // Valid registration — open company name accepted without pre-binding, attempting 'auditor' escalation coerces to 'basico'
   const valid = validateSelfRegistrationInput({
     nome: 'Juliana Silva',
     cpf: '39053344705',
     email: 'juliana@alfa.com.br',
     telefone: '11988887777',
     username: 'juliana.silva',
-    password: 'Password123',
-    confirmPassword: 'Password123',
-    empresaId: 'cli-alfa',
+    empresaInformada: 'Alfa Comércio Ltda.',
     papelSugerido: 'auditor',
     authUsers: sampleAuthUsers,
     team: sampleTeam,
@@ -337,7 +363,8 @@ test('validateSelfRegistrationInput enforces valid unique CPF, unique username, 
     assert.equal(valid.data.cpfFormatted, '390.533.447-05');
     assert.equal(valid.data.username, 'juliana.silva');
     assert.equal(valid.data.papelSugerido, 'basico');
-    assert.equal(valid.data.empresaId, 'cli-alfa');
+    assert.equal(valid.data.empresaInformada, 'Alfa Comércio Ltda.');
+    assert.equal(valid.data.telefoneFormatted, '(11) 98888-7777');
   }
 });
 

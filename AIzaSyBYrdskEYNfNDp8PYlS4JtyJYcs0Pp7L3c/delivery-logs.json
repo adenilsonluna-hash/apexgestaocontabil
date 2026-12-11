@@ -1,0 +1,29 @@
+[
+  {
+    "id": "dlv-314385abcab7",
+    "emIso": "2026-12-11T12:51:55.091Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "provider_unconfigured",
+    "provider": "sms",
+    "detalhe": "Provedor de SMS não configurado neste ambiente (configure TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER ou SMS_WEBHOOK_URL)."
+  },
+  {
+    "id": "dlv-14a35127d87d",
+    "emIso": "2026-12-11T12:51:50.298Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-6655",
+    "status": "provider_unconfigured",
+    "provider": "sms",
+    "detalhe": "Provedor de SMS não configurado neste ambiente (configure TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER ou SMS_WEBHOOK_URL)."
+  },
+  {
+    "id": "dlv-0ab38a9fd2b4",
+    "emIso": "2026-12-11T12:51:50.297Z",
+    "canal": "email",
+    "destinoMascarado": "ju************@alfa.com.br",
+    "status": "failed",
+    "provider": "resend",
+    "detalhe": "Provedor de e-mail recusou o envio (HTTP 401)."
+  }
+]

@@ -7,10 +7,9 @@ import {
   TeamMember,
   UserRole,
 } from '../types/apex';
-import { formatCnpj, formatCpf, onlyDigits, validateCnpj, validateCpf } from './brDocuments';
+import { formatCpf, onlyDigits, validateCpf } from './brDocuments';
 import {
   EXTERNAL_USER_ALLOWED_ROLES,
-  isExternalClientCompany,
   validateExternalUserLoginAvailability,
 } from './externalUserOnboarding';
 import {
@@ -253,7 +252,12 @@ export const findExistingCpfOwner = (opts: {
   portalRequests: readonly PortalRequest[];
   ignoreUserId?: string;
   ignoreRequestId?: string;
-}): { duplicate: boolean; source?: 'auth' | 'team' | 'pending_request'; ownerName?: string } => {
+}): {
+  duplicate: boolean;
+  source?: 'auth' | 'team' | 'pending_request' | 'complementation_request';
+  ownerName?: string;
+  requestProtocol?: string;
+} => {
   const digits = onlyDigits(opts.cpf);
   if (digits.length !== 11) {
     return { duplicate: false };
@@ -279,15 +283,25 @@ export const findExistingCpfOwner = (opts: {
     return { duplicate: true, source: 'team', ownerName: inTeam.nome };
   }
 
-  const inPending = opts.portalRequests.find(
+  const inOpenRequest = opts.portalRequests.find(
     (r) =>
       r.id !== opts.ignoreRequestId &&
-      r.status === 'pendente' &&
+      (r.status === 'pendente' ||
+        r.status === 'em_analise' ||
+        r.status === 'aguardando_complementacao') &&
       r.doc &&
       normalizeDocIdentifier(r.doc, 'cpf') === digits,
   );
-  if (inPending) {
-    return { duplicate: true, source: 'pending_request', ownerName: inPending.nome };
+  if (inOpenRequest) {
+    return {
+      duplicate: true,
+      source:
+        inOpenRequest.status === 'aguardando_complementacao'
+          ? 'complementation_request'
+          : 'pending_request',
+      ownerName: inOpenRequest.nome,
+      requestProtocol: inOpenRequest.protocolo,
+    };
   }
 
   return { duplicate: false };
@@ -300,16 +314,18 @@ export interface SelfRegistrationInput {
   telefone?: string;
   cargo?: string;
   username: string;
-  password: string;
-  confirmPassword: string;
-  empresaId?: string;
+  password?: string;
+  confirmPassword?: string;
+  requirePassword?: boolean;
+  /** Open text reference field: "Nome da empresa à qual deseja solicitar acesso" */
   empresaNome?: string;
-  empresaCnpj?: string;
+  empresaInformada?: string;
   papelSugerido?: UserRole;
+  ignoreRequestId?: string;
   authUsers: readonly LocalUser[];
   team: readonly TeamMember[];
   portalRequests: readonly PortalRequest[];
-  clients: readonly Client[];
+  clients?: readonly Client[];
 }
 
 export interface ValidatedSelfRegistration {
@@ -320,9 +336,8 @@ export interface ValidatedSelfRegistration {
   telefoneFormatted: string;
   cargo: string;
   username: string;
-  empresaId?: string;
   empresaNome: string;
-  empresaDoc: string;
+  empresaInformada: string;
   papelSugerido: Exclude<UserRole, 'auditor'>;
 }
 
@@ -347,14 +362,21 @@ export const validateSelfRegistrationInput = (
     authUsers: input.authUsers,
     team: input.team,
     portalRequests: input.portalRequests,
+    ignoreRequestId: input.ignoreRequestId,
   });
   if (cpfCheck.duplicate) {
     return {
       ok: false,
       error:
-        cpfCheck.source === 'pending_request'
-          ? 'Já existe uma solicitação pendente com este CPF aguardando liberação do Auditor Master.'
-          : 'Este CPF já está vinculado a um usuário cadastrado no sistema. Utilize "Entrar" ou "Esqueci minha senha".',
+        cpfCheck.source === 'complementation_request'
+          ? `Já existe uma solicitação aguardando dados complementares para este CPF${
+              cpfCheck.requestProtocol ? ` (Protocolo ${cpfCheck.requestProtocol})` : ''
+            }. Utilize a opção "Complementar solicitação" para atualizar o pedido original.`
+          : cpfCheck.source === 'pending_request'
+            ? `Já existe uma solicitação em aberto para este CPF${
+                cpfCheck.requestProtocol ? ` (Protocolo ${cpfCheck.requestProtocol})` : ''
+              } aguardando análise do Auditor Master.`
+            : 'Este CPF já está vinculado a um usuário cadastrado no sistema. Utilize "Entrar" ou "Esqueci minha senha".',
     };
   }
 
@@ -362,7 +384,8 @@ export const validateSelfRegistrationInput = (
   if (/^\d{11}$/.test(onlyDigits(rawUsername)) && /^[\d.\-\s]+$/.test(rawUsername)) {
     return {
       ok: false,
-      error: 'Escolha um nome de usuário com letras (ex.: mario ou joao.silva). Seu CPF já servirá como login alternativo.',
+      error:
+        'Escolha um nome de usuário com letras (ex.: mario ou joao.silva). Seu CPF já servirá como login alternativo.',
     };
   }
 
@@ -371,6 +394,7 @@ export const validateSelfRegistrationInput = (
     authUsers: input.authUsers,
     team: input.team,
     portalRequests: input.portalRequests,
+    ignoreRequestId: input.ignoreRequestId,
   });
   if (!loginCheck.ok) {
     return { ok: false, error: loginCheck.error || 'Nome de usuário indisponível.' };
@@ -380,52 +404,36 @@ export const validateSelfRegistrationInput = (
   if (!isValidRecoveryEmail(email)) {
     return {
       ok: false,
-      error: 'Informe um e-mail válido para recuperação de senha e confirmação do cadastro.',
+      error: 'Informe um e-mail válido para notificação e confirmação de identidade no primeiro acesso.',
     };
   }
 
   const telefoneRaw = (input.telefone || '').trim();
-  if (telefoneRaw && !isValidBrPhone(telefoneRaw)) {
+  if (!telefoneRaw || !isValidBrPhone(telefoneRaw)) {
     return {
       ok: false,
-      error: 'Informe um celular/WhatsApp válido com DDD (10 ou 11 dígitos) ou deixe em branco.',
+      error: 'Informe um número de celular válido com DDD (10 ou 11 dígitos) para confirmação de identidade via SMS.',
     };
   }
 
-  if (input.password.length < 6) {
-    return { ok: false, error: 'A senha deve conter no mínimo 6 caracteres.' };
-  }
-  if (input.password !== input.confirmPassword) {
-    return { ok: false, error: 'A confirmação de senha não confere.' };
-  }
-
-  const externalClients = input.clients.filter(isExternalClientCompany);
-  const selectedCompany = input.empresaId
-    ? externalClients.find((c) => c.id === input.empresaId)
-    : undefined;
-
-  let empresaNome = selectedCompany?.nome || (input.empresaNome || '').trim();
-  let empresaDoc = selectedCompany?.doc || (input.empresaCnpj || '').trim();
-
-  if (!selectedCompany) {
-    if (empresaNome.length < 3) {
-      return {
-        ok: false,
-        error:
-          externalClients.length > 0
-            ? 'Selecione a empresa vinculada ou informe o nome da empresa solicitante.'
-            : 'Informe o nome da empresa à qual seu acesso será vinculado.',
-      };
+  if (input.requirePassword) {
+    const pwd = input.password || '';
+    const confirm = input.confirmPassword || '';
+    if (pwd.length < 6) {
+      return { ok: false, error: 'A senha deve conter no mínimo 6 caracteres.' };
     }
-    const cnpjDigits = onlyDigits(empresaDoc);
-    if (cnpjDigits.length > 0) {
-      if (cnpjDigits.length === 14 && !validateCnpj(cnpjDigits)) {
-        return { ok: false, error: 'O CNPJ informado para a empresa não é válido.' };
-      }
-      if (cnpjDigits.length === 14) {
-        empresaDoc = formatCnpj(cnpjDigits);
-      }
+    if (pwd !== confirm) {
+      return { ok: false, error: 'A confirmação de senha não confere.' };
     }
+  }
+
+  // Strictly open reference text field — NEVER lists or auto-matches registered companies!
+  const empresaInformada = (input.empresaInformada ?? input.empresaNome ?? '').trim();
+  if (empresaInformada.length < 3) {
+    return {
+      ok: false,
+      error: 'Informe o nome da empresa à qual deseja solicitar acesso (mínimo de 3 caracteres).',
+    };
   }
 
   const allowedRoleValues = new Set(EXTERNAL_USER_ALLOWED_ROLES.map((r) => r.value));
@@ -443,12 +451,11 @@ export const validateSelfRegistrationInput = (
       cpfFormatted: formatCpf(cpfDigits),
       cpfDigits,
       email,
-      telefoneFormatted: telefoneRaw ? formatBrPhoneInput(telefoneRaw) : '',
+      telefoneFormatted: formatBrPhoneInput(telefoneRaw),
       cargo: (input.cargo || '').trim() || 'Usuário da Empresa',
       username: loginCheck.normalizedLogin,
-      empresaId: selectedCompany?.id,
-      empresaNome,
-      empresaDoc,
+      empresaNome: empresaInformada,
+      empresaInformada,
       papelSugerido: safeRole,
     },
   };

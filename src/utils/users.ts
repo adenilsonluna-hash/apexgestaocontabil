@@ -589,7 +589,15 @@ export const findAuthUserByIdentifier = (
 export const mergeMemberIntoAuthUsers = (
   authUsers: LocalUser[],
   member: TeamMember,
-  passwordCredentials?: { salt: string; h: string; mustChangePassword?: boolean },
+  passwordCredentials?: {
+    salt: string;
+    h: string;
+    mustChangePassword?: boolean;
+    firstAccessPending?: boolean;
+    firstAccessVerifiedAtIso?: string;
+    firstAccessChannel?: 'email' | 'sms';
+    passwordChangedAtIso?: string;
+  },
 ): LocalUser[] => {
   const normDoc = normalizeDocIdentifier(member.documento, member.docTipo);
   const idx = authUsers.findIndex(
@@ -633,6 +641,22 @@ export const mergeMemberIntoAuthUsers = (
                   salt: passwordCredentials.salt,
                   h: passwordCredentials.h,
                   mustChangePassword: passwordCredentials.mustChangePassword ?? false,
+                  firstAccessPending:
+                    passwordCredentials.firstAccessPending !== undefined
+                      ? passwordCredentials.firstAccessPending
+                      : u.firstAccessPending,
+                  firstAccessVerifiedAtIso:
+                    passwordCredentials.firstAccessVerifiedAtIso !== undefined
+                      ? passwordCredentials.firstAccessVerifiedAtIso
+                      : u.firstAccessVerifiedAtIso,
+                  firstAccessChannel:
+                    passwordCredentials.firstAccessChannel !== undefined
+                      ? passwordCredentials.firstAccessChannel
+                      : u.firstAccessChannel,
+                  passwordChangedAtIso:
+                    passwordCredentials.passwordChangedAtIso !== undefined
+                      ? passwordCredentials.passwordChangedAtIso
+                      : u.passwordChangedAtIso,
                 }
               : {}),
           }
@@ -665,6 +689,10 @@ export const mergeMemberIntoAuthUsers = (
       lockedByFailedAttempts: Boolean(member.lockedByFailedAttempts),
       lockedAt: member.lockedAt,
       mustChangePassword: passwordCredentials.mustChangePassword ?? false,
+      firstAccessPending: Boolean(passwordCredentials.firstAccessPending),
+      firstAccessVerifiedAtIso: passwordCredentials.firstAccessVerifiedAtIso,
+      firstAccessChannel: passwordCredentials.firstAccessChannel,
+      passwordChangedAtIso: passwordCredentials.passwordChangedAtIso,
       permissions: member.permissions,
       salt: passwordCredentials.salt,
       h: passwordCredentials.h,

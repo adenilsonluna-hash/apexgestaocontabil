@@ -16,8 +16,17 @@ import { brl, formatDate, todayIso } from '../utils/format';
 import {
   buildCompanyFinancialSnapshot,
   CashFlowGranularity,
+  getBillRemainingAmount,
   UnifiedBillStatus,
 } from '../utils/unifiedFinancialEngine';
+import { ClientSettlementAuditRecord } from '../utils/clientSettlementAudit';
+import {
+  buildSettlementReceiptContextFromPortalBill,
+  SettlementReceiptContext,
+} from '../utils/settlementReceipt';
+import { ClientSettlementAuditPanel } from './ClientSettlementAuditPanel';
+import { PreviewTarget } from './FilePreviewModal';
+import { SettlementReceiptModal } from './SettlementReceiptModal';
 
 interface ClientFinancialHubDashboardProps {
   client: Client;
@@ -31,13 +40,21 @@ interface ClientFinancialHubDashboardProps {
       | 'fornecedores'
       | 'relatorios_fin',
   ) => void;
+  onUpdateState?: (updater: (prev: AppState) => AppState, auditAction?: string) => void;
+  onPreviewFile?: (target: PreviewTarget) => void;
+  onNotify?: (msg: string, isOk?: boolean) => void;
 }
 
 export function ClientFinancialHubDashboard({
   client,
   state,
   onNavigateTab,
+  onUpdateState,
+  onPreviewFile,
+  onNotify,
 }: ClientFinancialHubDashboardProps) {
+  const [auditReceiptContext, setAuditReceiptContext] =
+    useState<SettlementReceiptContext | null>(null);
   const today = todayIso();
   const [selectedMonth, setSelectedMonth] = useState<string>(today.slice(0, 7));
   const [statusFilter, setStatusFilter] = useState<'todos' | UnifiedBillStatus>('todos');
@@ -555,6 +572,43 @@ export function ClientFinancialHubDashboard({
           </div>
         </section>
       </div>
+
+      {/* Detailed Settlement Audit Trail for Contas a Pagar & Contas a Receber */}
+      <ClientSettlementAuditPanel
+        client={client}
+        bills={state.clientFinancialBills}
+        defaultTipoFilter="todos"
+        onOpenReceiptPdf={(record: ClientSettlementAuditRecord) => {
+          const ctx = buildSettlementReceiptContextFromPortalBill(
+            state,
+            record.bill,
+            client,
+            {
+              date: record.dataBaixa,
+              forma: record.formaPagamento,
+              notes: record.observacoes,
+              receiptNumber: record.reciboNumero,
+              settledBy: record.baixadoPor,
+              settledAtIso: record.baixadoEmIso,
+              amount: record.valorBaixado,
+              originalAmount: record.valorOriginal,
+              remainingAfter: getBillRemainingAmount(record.bill),
+            },
+          );
+          setAuditReceiptContext(ctx);
+        }}
+      />
+
+      <SettlementReceiptModal
+        open={Boolean(auditReceiptContext)}
+        state={state}
+        context={auditReceiptContext}
+        autoShowInlinePdf
+        onClose={() => setAuditReceiptContext(null)}
+        onUpdateState={onUpdateState}
+        onPreviewFile={onPreviewFile}
+        onNotify={onNotify || (() => undefined)}
+      />
     </div>
   );
 }

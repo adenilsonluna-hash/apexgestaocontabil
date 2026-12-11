@@ -3,13 +3,11 @@ import {
   ArrowDownCircle,
   ArrowUpCircle,
   Ban,
-  Building2,
   CheckCircle2,
   Clock,
   Download,
   Eye,
   FileText,
-  Link2,
   Paperclip,
   Pencil,
   Plus,
@@ -20,6 +18,7 @@ import {
   Trash2,
   Wallet,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   AppState,
@@ -49,7 +48,6 @@ import {
   isLedgerMirroredPortalBillId,
   propagatePortalBillEditToLedger,
   propagatePortalBillSettlementToLedger,
-  SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX,
   SYNCED_LEDGER_PORTAL_BILL_PREFIX,
 } from '../utils/receivablesSync';
 import { isSelfOfficeClient } from '../utils/selfOfficeClient';
@@ -62,7 +60,6 @@ import {
   getBillRemainingAmount,
   getBillSettlements,
   getBillStatus,
-  resolveRegisteredCounterpartCompany,
   reverseBillSettlementWithSync,
   settleBillWithSync,
   updateBillWithIntercompanySync,
@@ -87,6 +84,11 @@ import {
   SettlementConfirmationStep,
   SettlementReceiptModal,
 } from './SettlementReceiptModal';
+import {
+  ClientSettlementAuditRecord,
+  formatSettlementTimestampBr,
+} from '../utils/clientSettlementAudit';
+import { ClientSettlementAuditPanel } from './ClientSettlementAuditPanel';
 import { StatusLabel } from './StatusBadge';
 import { UnifiedReportModal } from './UnifiedReportModal';
 
@@ -203,7 +205,6 @@ export function ClientFinancialPortalWorkspace({
   const [billDesc, setBillDesc] = useState('');
   const [billParty, setBillParty] = useState('');
   const [billPartyDoc, setBillPartyDoc] = useState('');
-  const [billIntercompanyId, setBillIntercompanyId] = useState('');
   const [billCategory, setBillCategory] = useState<string>(
     mode === 'contas_receber'
       ? CLIENT_BILL_CATEGORIES.receber[0]
@@ -233,6 +234,7 @@ export function ClientFinancialPortalWorkspace({
   const [portalReceiptModal, setPortalReceiptModal] = useState<{
     context: SettlementReceiptContext;
     justSettled: boolean;
+    autoShowInlinePdf?: boolean;
     initialSelection?: DocumentSigningSelection;
   } | null>(null);
 
@@ -242,13 +244,6 @@ export function ClientFinancialPortalWorkspace({
   const effectiveCanDelete = allowMutate && canDelete;
 
   const companyDirectory = registeredCompanies || state.c || [];
-  const otherRegisteredCompanies = useMemo(
-    () =>
-      companyDirectory
-        .filter((c) => c.id !== client.id && c.st !== 'inativo')
-        .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR')),
-    [companyDirectory, client.id],
-  );
 
   // Unified financial snapshot for Previsto × Realizado without double-counting
   const unifiedCashSnapshot = useMemo(
@@ -353,41 +348,6 @@ export function ClientFinancialPortalWorkspace({
       qtdQuitado,
     };
   }, [allCompanyBillsOfType, today]);
-
-  // Live intercompany resolution preview while filling Add Bill form
-  const matchedCounterpartCompany = useMemo(() => {
-    const matchedCustomer =
-      billTipo === 'receber'
-        ? companyCustomers.find(
-            (c) => c.nome.trim().toLowerCase() === billParty.trim().toLowerCase(),
-          )
-        : undefined;
-    const matchedSupplier =
-      billTipo === 'pagar'
-        ? companySuppliers.find(
-            (s) => s.razaoSocial.trim().toLowerCase() === billParty.trim().toLowerCase(),
-          )
-        : undefined;
-    const effectiveDoc =
-      billPartyDoc.trim() ||
-      matchedCustomer?.documento ||
-      matchedSupplier?.documento ||
-      '';
-    return resolveRegisteredCounterpartCompany(companyDirectory, client.id, {
-      contraparteEmpresaId: billIntercompanyId || undefined,
-      contraparteDoc: effectiveDoc || undefined,
-      contraparteNome: billParty.trim() || undefined,
-    });
-  }, [
-    billTipo,
-    companyCustomers,
-    companySuppliers,
-    billParty,
-    billPartyDoc,
-    billIntercompanyId,
-    companyDirectory,
-    client.id,
-  ]);
 
   const resetCashForm = (nextTipo: BookkeepingType) => {
     setEditingCashId(null);
@@ -695,7 +655,6 @@ export function ClientFinancialPortalWorkspace({
     setBillDesc('');
     setBillParty('');
     setBillPartyDoc('');
-    setBillIntercompanyId('');
     setBillCategory(CLIENT_BILL_CATEGORIES[billTipo][0]);
     setBillDue(today);
     setBillValue('');
@@ -710,15 +669,15 @@ export function ClientFinancialPortalWorkspace({
     return (last?.baixadoPor || bill.baixadoPor || '').trim() || undefined;
   };
 
+  const resolveBillSettledAtIso = (bill: ClientFinancialBill): string | undefined => {
+    const settlements = getBillSettlements(bill);
+    const last = settlements[settlements.length - 1];
+    return (last?.baixadoEmIso || bill.baixadoEmIso || '').trim() || undefined;
+  };
+
   const resolveBillContact = (
     bill: ClientFinancialBill,
   ): { phone?: string; email?: string } => {
-    if (bill.id.startsWith(SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX)) {
-      return {
-        phone: state.config.prest.contato || undefined,
-        email: state.config.prest.email || undefined,
-      };
-    }
     if (bill.contraparteEmpresaId) {
       const comp = companyDirectory.find((c) => c.id === bill.contraparteEmpresaId);
       if (comp) return { phone: comp.tel, email: comp.email };
@@ -752,7 +711,6 @@ export function ClientFinancialPortalWorkspace({
     setBillDesc(bill.descricao);
     setBillParty(bill.contraparte || '');
     setBillPartyDoc(bill.contraparteDoc || '');
-    setBillIntercompanyId(bill.contraparteEmpresaId || '');
     setBillCategory(bill.categoria || CLIENT_BILL_CATEGORIES[billTipo][0]);
     setBillDue(bill.vencimento);
     setBillValue(String(bill.valor));
@@ -942,14 +900,13 @@ export function ClientFinancialPortalWorkspace({
       billPartyDoc.trim() ||
       matchedCustomer?.documento ||
       matchedSupplier?.documento ||
-      matchedCounterpartCompany?.doc ||
       undefined;
-    const effectivePartyName =
-      billParty.trim() || matchedCounterpartCompany?.nome || undefined;
+    const effectivePartyName = billParty.trim() || undefined;
 
     if (editingBillId) {
       const updateInput = {
         billId: editingBillId,
+        expectedClientId: client.id,
         descricao: desc,
         valor: Number(numericValue.toFixed(2)),
         vencimento: billDue,
@@ -969,7 +926,8 @@ export function ClientFinancialPortalWorkspace({
         onNotify(previewEdit.error);
         return;
       }
-      const isMirroredLedgerBill = isLedgerMirroredPortalBillId(editingBillId);
+      const isMirroredLedgerBill =
+        isSelfOfficeClient(client) && isLedgerMirroredPortalBillId(editingBillId);
       onUpdateState(
         (prev) => {
           const res = updateBillWithIntercompanySync(prev, updateInput);
@@ -998,7 +956,6 @@ export function ClientFinancialPortalWorkspace({
       contraparteDoc: effectiveDoc,
       contraparteClienteId: matchedCustomer?.id,
       contraparteFornecedorId: matchedSupplier?.id,
-      contraparteEmpresaId: billIntercompanyId || matchedCounterpartCompany?.id,
       categoria: resolvedCategory,
       valor: Number(numericValue.toFixed(2)),
       vencimento: billDue,
@@ -1019,8 +976,6 @@ export function ClientFinancialPortalWorkspace({
       return;
     }
 
-    const opId = previewSync.primaryBill.intercompanyOpId;
-
     onUpdateState(
       (prev) => {
         const res = createBillWithIntercompanySync(prev, billInput);
@@ -1030,29 +985,18 @@ export function ClientFinancialPortalWorkspace({
           clientFinancialBills: res.nextBills,
         };
       },
-      previewSync.mirroredBill && previewSync.counterpartCompany
-        ? `Lançou conta a ${billTipo} (${client.nome}: ${desc} — ${brl(numericValue)}) com integração interempresa automática em ${previewSync.counterpartCompany.nome} (${opId})`
-        : `Cadastrou conta a ${billTipo} (${client.nome}: ${desc} — ${brl(numericValue)})`,
+      `Cadastrou conta a ${billTipo} (${client.nome}: ${desc} — ${brl(numericValue)})`,
     );
 
     resetBillForm();
     setShowBillForm(false);
 
-    if (previewSync.mirroredBill && previewSync.counterpartCompany) {
-      onNotify(
-        `Conta cadastrada e integrada automaticamente com ${previewSync.counterpartCompany.nome} (${
-          billTipo === 'receber' ? 'Contas a Pagar' : 'Contas a Receber'
-        } gerada · ${opId}).`,
-        true,
-      );
-    } else {
-      onNotify(
-        billTipo === 'pagar'
-          ? 'Conta a pagar cadastrada para esta empresa.'
-          : 'Conta a receber cadastrada para esta empresa.',
-        true,
-      );
-    }
+    onNotify(
+      billTipo === 'pagar'
+        ? 'Conta a pagar cadastrada exclusivamente para esta empresa.'
+        : 'Conta a receber cadastrada exclusivamente para esta empresa.',
+      true,
+    );
   };
 
   const openPortalBillSettleModal = (bill: ClientFinancialBill) => {
@@ -1074,7 +1018,130 @@ export function ClientFinancialPortalWorkspace({
 
   const openPortalBillReceiptModal = (bill: ClientFinancialBill) => {
     const ctx = buildSettlementReceiptContextFromPortalBill(state, bill, client);
-    setPortalReceiptModal({ context: ctx, justSettled: false });
+    setPortalReceiptModal({ context: ctx, justSettled: false, autoShowInlinePdf: true });
+  };
+
+  const openAuditRecordReceiptModal = (record: ClientSettlementAuditRecord) => {
+    const ctx = buildSettlementReceiptContextFromPortalBill(state, record.bill, client, {
+      date: record.dataBaixa,
+      forma: record.formaPagamento,
+      notes: record.observacoes,
+      receiptNumber: record.reciboNumero,
+      settledBy: record.baixadoPor,
+      settledAtIso: record.baixadoEmIso,
+      amount: record.valorBaixado,
+      originalAmount: record.valorOriginal,
+      remainingAfter: getBillRemainingAmount(record.bill),
+    });
+    setPortalReceiptModal({ context: ctx, justSettled: false, autoShowInlinePdf: true });
+  };
+
+  const handleQuickSettleBill = (bill: ClientFinancialBill) => {
+    if (!onUpdateState || !effectiveCanEdit || bill.cli !== client.id || bill.canceladoEm) return;
+    const remaining = getBillRemainingAmount(bill);
+    if (remaining <= 0) return;
+
+    const settledDate = today;
+    const settledMethod = bill.formaPagamento || PAYMENT_METHODS[0];
+    const isApexSelfLedgerMirror =
+      isSelfOfficeClient(client) && bill.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX);
+    const shouldSyncCash = canSyncCashFlow && syncToCashOnSettle && !isApexSelfLedgerMirror;
+    const nowIso = new Date().toISOString();
+    const receiptNumber = resolveNextPortalReceiptNumber(state, client.id, settledDate);
+
+    const receiptBillForAmount: ClientFinancialBill = {
+      ...bill,
+      pagoEm: settledDate,
+      formaPagamento: settledMethod,
+      baixadoPor: effectiveActorName,
+      baixadoEmIso: nowIso,
+      reciboNumero: receiptNumber,
+    };
+
+    const createdClientReceipt = buildClientReceiptFromPortalBill(
+      receiptBillForAmount,
+      client,
+      receiptNumber,
+      {
+        date: settledDate,
+        forma: settledMethod,
+        notes: bill.observacoes,
+        valor: remaining,
+      },
+    );
+
+    onUpdateState(
+      (prev) => {
+        const res = settleBillWithSync(prev, {
+          billId: bill.id,
+          expectedClientId: client.id,
+          amount: remaining,
+          settledDate,
+          forma: settledMethod,
+          obs: bill.observacoes?.trim() || undefined,
+          syncCashFlow: shouldSyncCash,
+          reciboNumero: receiptNumber,
+          reciboId: createdClientReceipt.id,
+          baixadoPor: effectiveActorName,
+          baixadoEmIso: nowIso,
+          refToday: today,
+        });
+        if (!res.ok) return prev;
+        const nextLedger = isApexSelfLedgerMirror
+          ? propagatePortalBillSettlementToLedger(prev.l, bill, settledDate, {
+              amount: remaining,
+              forma: settledMethod,
+              notes: bill.observacoes?.trim() || undefined,
+              receiptNumber,
+              baixadoPor: effectiveActorName,
+              baixadoEmIso: nowIso,
+            })
+          : prev.l;
+
+        const nextClientReceipts =
+          bill.tipo === 'receber'
+            ? [createdClientReceipt, ...(prev.clientIssuedReceipts || [])]
+            : prev.clientIssuedReceipts;
+
+        return {
+          ...prev,
+          clientFinancialBills: res.nextBills,
+          bookkeepingEntries: res.nextBookkeepingEntries,
+          l: nextLedger,
+          clientIssuedReceipts: nextClientReceipts,
+        };
+      },
+      `Baixa rápida de ${brl(remaining)} em conta a ${bill.tipo} (${client.nome}: ${bill.descricao} · Recibo ${receiptNumber}) por ${effectiveActorName}`,
+    );
+
+    const hasManual = Boolean(resolveCompanyManualSignature(client, state.config.prest));
+    const ctx = buildSettlementReceiptContextFromPortalBill(state, receiptBillForAmount, client, {
+      date: settledDate,
+      forma: settledMethod,
+      notes: bill.observacoes,
+      receiptNumber,
+      settledBy: effectiveActorName,
+      settledAtIso: nowIso,
+      amount: remaining,
+      originalAmount: bill.valor,
+      remainingAfter: 0,
+    });
+
+    setPortalReceiptModal({
+      context: ctx,
+      justSettled: true,
+      autoShowInlinePdf: true,
+      initialSelection: {
+        useManualSignature: hasManual,
+        useDigitalCertificate: false,
+        certificateId: '',
+      },
+    });
+
+    onNotify(
+      `Baixa rápida (${brl(remaining)}) concluída por ${effectiveActorName}. Recibo nº ${receiptNumber} exibido em PDF.`,
+      true,
+    );
   };
 
   const handleRequestPortalBillSettleConfirm = (e: FormEvent) => {
@@ -1108,8 +1175,10 @@ export function ClientFinancialPortalWorkspace({
     );
     const remainingAfter = Math.max(0, Number((remaining - effectiveAmount).toFixed(2)));
     const isFullSettlement = effectiveAmount >= remaining - 0.009;
-    const isApexSelfLedgerMirror = bill.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX);
-    const isAnyLedgerMirror = isLedgerMirroredPortalBillId(bill.id);
+    const isApexSelfLedgerMirror =
+      isSelfOfficeClient(client) && bill.id.startsWith(SYNCED_LEDGER_PORTAL_BILL_PREFIX);
+    const isAnyLedgerMirror =
+      isSelfOfficeClient(client) && isLedgerMirroredPortalBillId(bill.id);
     const shouldSyncCash = canSyncCashFlow && syncToCashOnSettle && !isApexSelfLedgerMirror;
     const nowIso = new Date().toISOString();
     const receiptNumber = settleBillGenerateReceipt
@@ -1134,12 +1203,11 @@ export function ClientFinancialPortalWorkspace({
           })
         : null;
 
-    let syncedCounterpartFlag = Boolean(bill.linkedBillId || isAnyLedgerMirror);
-
     onUpdateState(
       (prev) => {
         const res = settleBillWithSync(prev, {
           billId: bill.id,
+          expectedClientId: client.id,
           amount: effectiveAmount,
           settledDate: settleBillDate,
           forma: settleBillMethod,
@@ -1152,7 +1220,6 @@ export function ClientFinancialPortalWorkspace({
           refToday: today,
         });
         if (!res.ok) return prev;
-        syncedCounterpartFlag = Boolean(res.updatedCounterpartBill || isAnyLedgerMirror);
         const nextLedger = isAnyLedgerMirror
           ? propagatePortalBillSettlementToLedger(prev.l, bill, settleBillDate, {
               amount: effectiveAmount,
@@ -1178,8 +1245,8 @@ export function ClientFinancialPortalWorkspace({
         };
       },
       `Confirmou baixa ${isFullSettlement ? 'total' : 'parcial'} de ${brl(effectiveAmount)} em conta a ${bill.tipo} (${client.nome}: ${bill.descricao}${
-        bill.intercompanyOpId ? ` · Interempresa ${bill.intercompanyOpId}` : ''
-      }${receiptNumber ? ` · Recibo ${receiptNumber}` : ''}) por ${effectiveActorName}`,
+        receiptNumber ? ` · Recibo ${receiptNumber}` : ''
+      }) por ${effectiveActorName}`,
     );
 
     const shouldOpenReceipt = settleBillGenerateReceipt;
@@ -1194,6 +1261,7 @@ export function ClientFinancialPortalWorkspace({
         notes: settleBillNotes,
         receiptNumber,
         settledBy: effectiveActorName,
+        settledAtIso: nowIso,
         amount: effectiveAmount,
         originalAmount: bill.valor,
         remainingAfter,
@@ -1201,20 +1269,17 @@ export function ClientFinancialPortalWorkspace({
       setPortalReceiptModal({
         context: ctx,
         justSettled: true,
+        autoShowInlinePdf: true,
         initialSelection: savedSelection,
       });
     }
 
     onNotify(
-      syncedCounterpartFlag
+      shouldSyncCash || isAnyLedgerMirror
         ? `${bill.tipo === 'receber' ? 'Recebimento' : 'Pagamento'} ${
             isFullSettlement ? 'total' : 'parcial'
-          } (${brl(effectiveAmount)}) confirmado por ${effectiveActorName}, refletido no Fluxo de Caixa e sincronizado com a contraparte.`
-        : shouldSyncCash || isAnyLedgerMirror || isSelfOfficeClient(client)
-          ? `${bill.tipo === 'receber' ? 'Recebimento' : 'Pagamento'} ${
-              isFullSettlement ? 'total' : 'parcial'
-            } (${brl(effectiveAmount)}) confirmado por ${effectiveActorName} e integrado ao Fluxo de Caixa.`
-          : `${bill.tipo === 'receber' ? 'Recebimento' : 'Pagamento'} (${brl(effectiveAmount)}) confirmado por ${effectiveActorName}.`,
+          } (${brl(effectiveAmount)}) confirmado por ${effectiveActorName} e refletido no Fluxo de Caixa da empresa.`
+        : `${bill.tipo === 'receber' ? 'Recebimento' : 'Pagamento'} (${brl(effectiveAmount)}) confirmado por ${effectiveActorName}.`,
       true,
     );
   };
@@ -1224,15 +1289,14 @@ export function ClientFinancialPortalWorkspace({
     const paidAmount = getBillPaidAmount(bill);
     if (paidAmount <= 0) return;
 
-    const isAnyLedgerMirror = isLedgerMirroredPortalBillId(bill.id);
+    const isAnyLedgerMirror =
+      isSelfOfficeClient(client) && isLedgerMirroredPortalBillId(bill.id);
     const confirmedReopen = await confirmAction({
       title: 'Confirmar estorno de baixa?',
       description: `Os lançamentos realizados de "${bill.descricao}" (${client.nome}) serão estornados e o saldo voltará para Em aberto.`,
       amount: paidAmount,
       warningNote:
-        bill.linkedBillId || isAnyLedgerMirror
-          ? 'Esta conta possui integração interempresa / APEX: o estorno também será sincronizado na empresa contraparte e nos respectivos Fluxos de Caixa.'
-          : 'Os lançamentos correspondentes no Fluxo de Caixa serão removidos sem duplicidade.',
+        'Os lançamentos correspondentes no Fluxo de Caixa desta empresa serão removidos sem duplicidade.',
       confirmLabel: 'Sim, estornar baixa',
       cancelLabel: 'Cancelar',
       tone: 'warning',
@@ -1243,6 +1307,7 @@ export function ClientFinancialPortalWorkspace({
       (prev) => {
         const res = reverseBillSettlementWithSync(prev, {
           billId: bill.id,
+          expectedClientId: client.id,
           refToday: today,
         });
         if (!res.ok) return prev;
@@ -1256,17 +1321,10 @@ export function ClientFinancialPortalWorkspace({
           l: nextLedger,
         };
       },
-      `Estornou baixa da conta a ${bill.tipo} (${client.nome}: ${bill.descricao}${
-        bill.intercompanyOpId ? ` · Interempresa ${bill.intercompanyOpId}` : ''
-      })`,
+      `Estornou baixa da conta a ${bill.tipo} (${client.nome}: ${bill.descricao})`,
     );
 
-    onNotify(
-      bill.linkedBillId || isAnyLedgerMirror
-        ? 'Baixa estornada e sincronizada com a contraparte e Fluxo de Caixa.'
-        : 'Baixa estornada e título reaberto com sucesso.',
-      true,
-    );
+    onNotify('Baixa estornada e título reaberto com sucesso.', true);
   };
 
   const handleCancelBill = async (bill: ClientFinancialBill) => {
@@ -1275,9 +1333,8 @@ export function ClientFinancialPortalWorkspace({
       title: 'Cancelar este lançamento financeiro?',
       description: `A conta "${bill.descricao}" (${client.nome}) será marcada como Cancelada, preservando o histórico para auditoria.`,
       amount: bill.valor,
-      warningNote: bill.linkedBillId
-        ? 'Como esta operação é interempresa, o título correspondente na empresa contraparte também será cancelado e eventuais baixas serão estornadas.'
-        : 'Eventuais valores já baixados no Fluxo de Caixa serão estornados automaticamente.',
+      warningNote:
+        'Eventuais valores já baixados no Fluxo de Caixa desta empresa serão estornados automaticamente.',
       confirmLabel: 'Sim, cancelar lançamento',
       cancelLabel: 'Voltar',
       tone: 'danger',
@@ -1288,6 +1345,7 @@ export function ClientFinancialPortalWorkspace({
       (prev) => {
         const res = cancelBillWithSync(prev, {
           billId: bill.id,
+          expectedClientId: client.id,
           reason: `Cancelado por ${effectiveActorName}`,
           refToday: today,
         });
@@ -1298,34 +1356,28 @@ export function ClientFinancialPortalWorkspace({
           bookkeepingEntries: res.nextBookkeepingEntries,
         };
       },
-      `Cancelou conta a ${bill.tipo} (${client.nome}: ${bill.descricao}${
-        bill.intercompanyOpId ? ` · Interempresa ${bill.intercompanyOpId}` : ''
-      })`,
+      `Cancelou conta a ${bill.tipo} (${client.nome}: ${bill.descricao})`,
     );
 
-    onNotify(
-      bill.linkedBillId
-        ? 'Lançamento cancelado e sincronizado com a empresa contraparte.'
-        : 'Lançamento cancelado com preservação do histórico.',
-      true,
-    );
+    onNotify('Lançamento cancelado com preservação do histórico.', true);
   };
 
   const handleDeleteBill = async (bill: ClientFinancialBill) => {
     if (!onUpdateState || bill.cli !== client.id) return;
-    const isAnyLedgerMirror = isLedgerMirroredPortalBillId(bill.id);
+    const isAnyLedgerMirror =
+      isSelfOfficeClient(client) && isLedgerMirroredPortalBillId(bill.id);
     const confirmed = await confirmDelete({
       entityKind: bill.tipo === 'receber' ? 'conta a receber' : 'conta a pagar',
       entityName: bill.descricao,
       amount: bill.valor,
-      extraDetail: bill.linkedBillId
-        ? `Empresa: ${client.nome}. Este título possui vínculo interempresa; a exclusão removerá também o espelho na empresa contraparte.`
-        : isAnyLedgerMirror
-          ? `Empresa: ${client.nome}. Este lançamento está integrado ao Financeiro Administrativo e também será removido de lá.`
-          : `Empresa: ${client.nome}.`,
+      extraDetail: isAnyLedgerMirror
+        ? `Empresa: ${client.nome}. Este lançamento do escritório será removido também do Financeiro Administrativo.`
+        : `Empresa: ${client.nome}. A exclusão afeta exclusivamente os registros financeiros desta empresa.`,
     });
     if (!confirmed) return;
-    const sourceLedgerId = extractSourceLedgerIdFromPortalBill(bill.id) || '';
+    const sourceLedgerId = isAnyLedgerMirror
+      ? extractSourceLedgerIdFromPortalBill(bill.id) || ''
+      : '';
     const linkedCashIds = new Set<string>(
       [
         bill.cashEntryId,
@@ -1333,34 +1385,20 @@ export function ClientFinancialPortalWorkspace({
       ].filter((id): id is string => Boolean(id)),
     );
     onUpdateState(
-      (prev) => {
-        const counterpartBill = bill.linkedBillId
-          ? (prev.clientFinancialBills || []).find((b) => b.id === bill.linkedBillId)
-          : undefined;
-        if (counterpartBill) {
-          if (counterpartBill.cashEntryId) linkedCashIds.add(counterpartBill.cashEntryId);
-          (counterpartBill.baixas || []).forEach((b) => {
-            if (b.cashEntryId) linkedCashIds.add(b.cashEntryId);
-          });
-        }
-        return {
-          ...prev,
-          l: sourceLedgerId
-            ? prev.l.filter(
-                (entry) => entry.id !== sourceLedgerId && entry.linkedEntryId !== sourceLedgerId,
-              )
-            : prev.l,
-          clientFinancialBills: (prev.clientFinancialBills || []).filter(
-            (item) => item.id !== bill.id && item.id !== bill.linkedBillId,
-          ),
-          bookkeepingEntries: (prev.bookkeepingEntries || []).filter(
-            (entry) =>
-              !linkedCashIds.has(entry.id) &&
-              entry.billId !== bill.id &&
-              (!bill.linkedBillId || entry.billId !== bill.linkedBillId),
-          ),
-        };
-      },
+      (prev) => ({
+        ...prev,
+        l: sourceLedgerId
+          ? prev.l.filter((entry) => entry.id !== sourceLedgerId)
+          : prev.l,
+        clientFinancialBills: (prev.clientFinancialBills || []).filter(
+          (item) => !(item.id === bill.id && item.cli === client.id),
+        ),
+        bookkeepingEntries: (prev.bookkeepingEntries || []).filter(
+          (entry) =>
+            entry.cli !== client.id ||
+            (!linkedCashIds.has(entry.id) && entry.billId !== bill.id),
+        ),
+      }),
       `Excluiu conta a ${bill.tipo} (${client.nome}: ${bill.descricao} — ${brl(bill.valor)})`,
     );
     onNotify('Registro excluído.', true);
@@ -2386,34 +2424,6 @@ export function ClientFinancialPortalWorkspace({
               />
             </label>
 
-            {!isCompanyRestricted && otherRegisteredCompanies.length > 0 && (
-              <label className="block sm:col-span-2 font-bold text-[#4A5E7A] dark:text-[#9DB2CE]">
-                Empresa cadastrada no APEX (integração automática AP ↔ AR)
-                <select
-                  data-testid="portal-bill-select-intercompany"
-                  value={billIntercompanyId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    setBillIntercompanyId(nextId);
-                    const target = otherRegisteredCompanies.find((c) => c.id === nextId);
-                    if (target) {
-                      setBillParty(target.nome);
-                      setBillPartyDoc(target.doc || '');
-                    }
-                  }}
-                  className="mt-1 w-full rounded-lg border border-[#CBD7E8] dark:border-[#1E3558] bg-white dark:bg-[#0D1B33] px-2.5 py-2 text-sm text-[#0A1D3B] dark:text-[#F1F5FB]"
-                >
-                  <option value="">Contraparte externa (sem espelho automático)</option>
-                  {otherRegisteredCompanies.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.nome}
-                      {c.doc ? ` · ${c.doc}` : ''}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
             <label className="block font-bold text-[#4A5E7A] dark:text-[#9DB2CE]">
               Categoria
               <select
@@ -2493,20 +2503,6 @@ export function ClientFinancialPortalWorkspace({
               />
             </label>
           </div>
-
-          {!editingBillId && matchedCounterpartCompany && (
-            <div
-              data-testid="portal-bill-intercompany-banner"
-              className="rounded-lg border border-[#C89B3C]/45 bg-[#FFFDF7] dark:bg-[#192844] px-3 py-2 text-xs text-[#0A1D3B] dark:text-[#F1F5FB] flex items-center gap-2"
-            >
-              <Link2 className="h-4 w-4 text-[#B8860B] dark:text-[#E5BD59] shrink-0" />
-              <span>
-                <strong>Integração automática interempresa ativa:</strong> ao salvar, o sistema registrará automaticamente a{' '}
-                <strong>{isPayable ? 'Conta a Receber' : 'Conta a Pagar'}</strong> correspondente em{' '}
-                <strong>{matchedCounterpartCompany.nome}</strong> com sincronização de baixas, estornos e cancelamentos.
-              </span>
-            </div>
-          )}
 
           <div className="flex justify-end gap-2">
             <button
@@ -2594,13 +2590,10 @@ export function ClientFinancialPortalWorkspace({
                 const isCancelled = status === 'cancelado';
                 const canSettleMore = !isCancelled && remAmt > 0;
                 const canReverse = !isCancelled && paidAmt > 0;
-                const isClientApexMirrored = bill.id.startsWith(
-                  SYNCED_APEX_RECEIVABLE_CLIENT_PAYABLE_PREFIX,
-                );
                 const settledBy = resolveBillSettledBy(bill);
-                const canEditThisBill =
-                  effectiveCanEdit && !isCancelled && (!isClientApexMirrored || !isCompanyRestricted);
-                const canCancelOrDeleteThisBill = !isClientApexMirrored || !isCompanyRestricted;
+                const settledAtIso = resolveBillSettledAtIso(bill);
+                const canEditThisBill = effectiveCanEdit && !isCancelled;
+                const canCancelOrDeleteThisBill = true;
                 return (
                   <tr
                     key={bill.id}
@@ -2615,26 +2608,6 @@ export function ClientFinancialPortalWorkspace({
                     <td className="px-3.5 py-2.5">
                       <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[#0A1D3B] dark:text-[#F1F5FB]">
                         <span className={isCancelled ? 'line-through' : ''}>{bill.descricao}</span>
-                        {isClientApexMirrored ? (
-                          <span
-                            data-testid="portal-bill-apex-contract-badge"
-                            title="Cobrança integrada automaticamente do contrato / honorários APEX"
-                            className="inline-flex items-center gap-1 text-[10px] font-bold text-[#0F766E] dark:text-[#5EEAD4]"
-                          >
-                            <Building2 className="h-3 w-3" />
-                            Contrato APEX · Honorários
-                          </span>
-                        ) : (
-                          bill.intercompanyOpId && (
-                            <span
-                              title={`Operação interempresa integrada (${bill.intercompanyOpId})`}
-                              className="inline-flex items-center gap-1 text-[10px] font-mono-num font-bold text-[#9A6F10] dark:text-[#E5BD59]"
-                            >
-                              <Building2 className="h-3 w-3" />
-                              Interempresa · {bill.intercompanyOpId}
-                            </span>
-                          )
-                        )}
                       </div>
                       <div className="text-[11px] text-[#4A5E7A] dark:text-[#9DB2CE]">
                         {[bill.categoria, bill.documentoRef].filter(Boolean).join(' · ')}
@@ -2686,6 +2659,12 @@ export function ClientFinancialPortalWorkspace({
                           <strong className="text-[#0A1D3B] dark:text-[#F1F5FB]">
                             {settledBy}
                           </strong>
+                          {settledAtIso && (
+                            <span className="block font-mono-num text-[10px] opacity-85">
+                              {formatSettlementTimestampBr(settledAtIso, bill.pagoEm || undefined)}
+                              {bill.reciboNumero ? ` · Recibo ${bill.reciboNumero}` : ''}
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>
@@ -2694,12 +2673,25 @@ export function ClientFinancialPortalWorkspace({
                         {effectiveCanEdit && canSettleMore && (
                           <button
                             type="button"
+                            data-testid="portal-bill-quick-settle-btn"
+                            onClick={() => handleQuickSettleBill(bill)}
+                            title={`Baixa rápida integral (${brl(remAmt)}) com emissão imediata de recibo em PDF`}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#0E7A54] hover:bg-[#0B6344] text-white px-2.5 py-1 text-xs font-extrabold transition cursor-pointer whitespace-nowrap"
+                          >
+                            <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                            Baixa rápida
+                          </button>
+                        )}
+                        {effectiveCanEdit && canSettleMore && (
+                          <button
+                            type="button"
                             data-testid="portal-bill-settle-btn"
                             onClick={() => openPortalBillSettleModal(bill)}
+                            title="Informar valor parcial, data ou forma de pagamento personalizada"
                             className="inline-flex items-center gap-1 text-xs font-bold text-[#0E7A54] dark:text-[#34D399] hover:underline cursor-pointer"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            {isPartial ? 'Baixar restante' : settledActionLabel}
+                            {isPartial ? 'Baixar restante' : `${settledActionLabel} (parcial)`}
                           </button>
                         )}
                         {paidAmt > 0 && !isCancelled && (
@@ -2710,7 +2702,7 @@ export function ClientFinancialPortalWorkspace({
                             className="inline-flex items-center gap-1 text-xs font-bold text-[#0B5B53] dark:text-[#5EEAD4] hover:underline cursor-pointer"
                           >
                             <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
-                            Visualizar Recibo
+                            Recibo PDF
                           </button>
                         )}
                         {canEditThisBill && (
@@ -2794,6 +2786,16 @@ export function ClientFinancialPortalWorkspace({
         )}
       </div>
 
+      {/* Detailed Settlement Audit Log (Contas a Pagar & Contas a Receber) */}
+      <div className="pt-2">
+        <ClientSettlementAuditPanel
+          client={client}
+          bills={state.clientFinancialBills}
+          defaultTipoFilter={billTipo}
+          onOpenReceiptPdf={openAuditRecordReceiptModal}
+        />
+      </div>
+
       {/* Portal Bill Settle Confirmation & Receipt Options Modal (Supports Partial & Full Settlement) */}
       <Modal
         open={Boolean(settleBillTarget)}
@@ -2869,11 +2871,6 @@ export function ClientFinancialPortalWorkspace({
                     </strong>
                   </span>
                 </div>
-                {settleBillTarget.intercompanyOpId && (
-                  <div className="pt-1 text-[11px] font-semibold text-[#9A6F10] dark:text-[#E5BD59]">
-                    Operação interempresa ({settleBillTarget.intercompanyOpId}): esta baixa atualizará automaticamente a conta correspondente da outra empresa.
-                  </div>
-                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -2993,6 +2990,7 @@ export function ClientFinancialPortalWorkspace({
         state={state}
         context={portalReceiptModal?.context || null}
         justSettled={portalReceiptModal?.justSettled}
+        autoShowInlinePdf={portalReceiptModal?.autoShowInlinePdf}
         initialSelection={portalReceiptModal?.initialSelection}
         onClose={() => setPortalReceiptModal(null)}
         onUpdateState={onUpdateState}

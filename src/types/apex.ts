@@ -705,10 +705,46 @@ export interface DocumentType {
   rt?: 'date' | 'text';
 }
 
+export type PortalRequestStatus =
+  | 'pendente'
+  | 'em_analise'
+  | 'aguardando_complementacao'
+  | 'aprovado'
+  | 'indeferido'
+  | 'bloqueado';
+
+export interface PortalRequestHistoryEvent {
+  id: string;
+  emIso: string;
+  tipo:
+    | 'solicitacao_criada'
+    | 'analise_iniciada'
+    | 'complementacao_solicitada'
+    | 'complementacao_enviada'
+    | 'aprovada'
+    | 'indeferida'
+    | 'notificacao_enviada';
+  ator: string;
+  descricao: string;
+  statusAnterior?: PortalRequestStatus;
+  statusNovo?: PortalRequestStatus;
+}
+
+export interface DeliveryAttemptRecord {
+  id: string;
+  emIso: string;
+  canal: 'email' | 'sms';
+  destinoMascarado: string;
+  status: 'sent' | 'provider_unconfigured' | 'failed';
+  provider?: string;
+  detalhe?: string;
+}
+
 export interface PortalRequest {
   id: string;
   protocolo?: string;
   tipoSolicitacao?: 'usuario_externo' | 'portal_empresa';
+  categoriaSolicitacao?: 'portal_cliente_cadastro' | 'outra_liberacao';
   nome: string;
   doc: string;
   tel: string;
@@ -720,16 +756,23 @@ export interface PortalRequest {
   papelSugerido?: Exclude<UserRole, 'auditor'>;
   allowedModulesSugeridos?: SystemModuleKey[];
   empresa: string;
+  empresaInformada?: string;
   empresaDoc?: string;
   empresaOrigemLinkId?: string;
   endereco?: string;
   enderecoDetalhado?: StructuredAddress;
   criado: string;
-  status: 'pendente' | 'aprovado' | 'bloqueado';
+  status: PortalRequestStatus;
   cli?: string;
   approvedUserId?: string;
   approvedUserCode?: string;
   observacaoMaster?: string;
+  solicitacaoComplementacao?: string;
+  complementacaoSolicitadaEm?: string;
+  complementacaoEnviadaEm?: string;
+  motivoIndeferimento?: string;
+  historicoEventos?: PortalRequestHistoryEvent[];
+  notificacoesEntrega?: DeliveryAttemptRecord[];
   perm: PortalPermissions;
   portalToken?: string;
   por?: string;
@@ -2831,6 +2874,10 @@ export interface LocalUser {
   allowedModules?: SystemModuleKey[];
   ativo?: boolean;
   mustChangePassword?: boolean;
+  firstAccessPending?: boolean;
+  firstAccessVerifiedAtIso?: string;
+  firstAccessChannel?: 'email' | 'sms';
+  passwordChangedAtIso?: string;
   failedLoginAttempts?: number;
   lockedByFailedAttempts?: boolean;
   lockedAt?: number;

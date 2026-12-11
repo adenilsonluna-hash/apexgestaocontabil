@@ -295,10 +295,9 @@ export interface CreateUnifiedBillResult {
 }
 
 /**
- * Registers a Conta a Receber or Conta a Pagar for a company and, whenever the
- * counterpart is unambiguously another registered company in APEX, automatically
- * creates the mirrored counterpart obligation (AR <-> AP) sharing a single
- * intercompanyOpId and bidirectional link. Prevents duplicate identical bills.
+ * Registers a Conta a Receber or Conta a Pagar strictly for a single company (`input.cli`).
+ * Complete financial isolation rule: creating a bill in one company NEVER creates,
+ * mirrors, duplicates, or modifies any financial record in any other company.
  */
 export const createBillWithIntercompanySync = (
   state: Pick<AppState, 'c' | 'clientFinancialBills'>,
@@ -323,24 +322,10 @@ export const createBillWithIntercompanySync = (
     return { ok: false, error: 'Informe a data de vencimento.' };
   }
 
-  const counterpartCompany = resolveRegisteredCounterpartCompany(state.c, input.cli, {
-    contraparteEmpresaId: input.contraparteEmpresaId,
-    contraparteDoc: input.contraparteDoc,
-    contraparteNome: input.contraparte,
-  });
+  const resolvedCounterpartName = (input.contraparte || '').trim();
+  const resolvedCounterpartDoc = (input.contraparteDoc || '').trim();
 
-  const resolvedCounterpartName = (
-    counterpartCompany?.nome ||
-    input.contraparte ||
-    ''
-  ).trim();
-  const resolvedCounterpartDoc = (
-    counterpartCompany?.doc ||
-    input.contraparteDoc ||
-    ''
-  ).trim();
-
-  // Duplicate guard: reject identical non-cancelled open bill with same key fields
+  // Duplicate guard scoped strictly to THIS company (`input.cli`)
   const duplicate = existingBills.find(
     (b) =>
       !b.canceladoEm &&
@@ -358,18 +343,12 @@ export const createBillWithIntercompanySync = (
     return {
       ok: false,
       error:
-        'Já existe um lançamento idêntico (mesma empresa, descrição, contraparte, valor e vencimento). Altere o número do documento se for uma nova cobrança.',
+        'Já existe um lançamento idêntico nesta empresa (mesma descrição, contraparte, valor e vencimento). Altere o número do documento se for uma nova cobrança.',
     };
   }
 
-  const primaryId = uid();
-  const mirroredId = counterpartCompany ? uid() : undefined;
-  const intercompanyOpId = counterpartCompany
-    ? generateIntercompanyOpId(existingBills, today)
-    : undefined;
-
   const primaryBill: ClientFinancialBill = {
-    id: primaryId,
+    id: uid(),
     cli: input.cli,
     tipo: input.tipo,
     descricao,
@@ -377,9 +356,6 @@ export const createBillWithIntercompanySync = (
     contraparteDoc: resolvedCounterpartDoc || undefined,
     contraparteClienteId: input.contraparteClienteId || undefined,
     contraparteFornecedorId: input.contraparteFornecedorId || undefined,
-    contraparteEmpresaId: counterpartCompany?.id,
-    intercompanyOpId,
-    linkedBillId: mirroredId,
     categoria: input.categoria,
     valor,
     valorPago: 0,
@@ -394,49 +370,18 @@ export const createBillWithIntercompanySync = (
     atualizadoEm: today,
   };
 
-  let mirroredBill: ClientFinancialBill | null = null;
-  if (counterpartCompany && mirroredId && intercompanyOpId) {
-    const mirrorTipo: ClientFinancialBillType = input.tipo === 'receber' ? 'pagar' : 'receber';
-    mirroredBill = {
-      id: mirroredId,
-      cli: counterpartCompany.id,
-      tipo: mirrorTipo,
-      descricao,
-      contraparte: issuerCompany.nome,
-      contraparteDoc: issuerCompany.doc || undefined,
-      contraparteEmpresaId: issuerCompany.id,
-      intercompanyOpId,
-      linkedBillId: primaryId,
-      categoria: mirrorTipo === 'pagar' ? 'Fornecedores' : 'Serviços Prestados',
-      valor,
-      valorPago: 0,
-      baixas: [],
-      vencimento: input.vencimento,
-      pagoEm: null,
-      formaPagamento: input.formaPagamento || 'Pix',
-      documentoRef: input.documentoRef?.trim() || intercompanyOpId,
-      observacoes: `Integrado automaticamente com ${issuerCompany.nome} (${intercompanyOpId})`,
-      origem: 'interempresa',
-      criadoPor: `Integração APEX (${issuerCompany.nome})`,
-      atualizadoEm: today,
-    };
-  }
-
-  const nextBills = mirroredBill
-    ? [primaryBill, mirroredBill, ...existingBills]
-    : [primaryBill, ...existingBills];
-
   return {
     ok: true,
     primaryBill,
-    mirroredBill,
-    counterpartCompany,
-    nextBills,
+    mirroredBill: null,
+    counterpartCompany: null,
+    nextBills: [primaryBill, ...existingBills],
   };
 };
 
 export interface UpdateUnifiedBillInput {
   billId: string;
+  expectedClientId?: string;
   descricao: string;
   valor: number;
   vencimento: string;
@@ -450,9 +395,8 @@ export interface UpdateUnifiedBillInput {
 }
 
 /**
- * Updates an existing bill's editable details and synchronizes shared fields
- * (description, amount, due date, payment method, doc ref) onto any linked
- * intercompany counterpart without losing settlement history.
+ * Updates an existing bill strictly within its owning company without ever
+ * altering or propagating changes to any other company's records.
  */
 export const updateBillWithIntercompanySync = (
   state: Pick<AppState, 'clientFinancialBills'>,
@@ -470,6 +414,12 @@ export const updateBillWithIntercompanySync = (
   const target = bills.find((b) => b.id === input.billId);
   if (!target) {
     return { ok: false, error: 'Conta não encontrada para edição.' };
+  }
+  if (input.expectedClientId && target.cli !== input.expectedClientId) {
+    return {
+      ok: false,
+      error: 'Acesso negado: esta conta pertence a outra empresa e não pode ser alterada.',
+    };
   }
   const descricao = input.descricao.trim();
   const valor = roundCurrency(Number(input.valor));
@@ -509,42 +459,19 @@ export const updateBillWithIntercompanySync = (
     atualizadoEm: today,
   };
 
-  let updatedCounterpartBill: ClientFinancialBill | null = null;
-  const nextBills = bills.map((b) => {
-    if (b.id === updatedBill.id) return updatedBill;
-    if (
-      (target.linkedBillId && b.id === target.linkedBillId) ||
-      (target.intercompanyOpId && b.intercompanyOpId === target.intercompanyOpId && b.id !== target.id)
-    ) {
-      const cpPaid = getBillPaidAmount(b);
-      const cpFull = cpPaid > 0 && cpPaid >= valor - 0.005;
-      const cpLastDate = getBillSettlements(b).map((s) => s.data).sort().pop() || null;
-      updatedCounterpartBill = {
-        ...b,
-        descricao,
-        valor,
-        vencimento: input.vencimento,
-        formaPagamento: input.formaPagamento || b.formaPagamento,
-        documentoRef:
-          input.documentoRef !== undefined ? input.documentoRef.trim() || b.intercompanyOpId : b.documentoRef,
-        pagoEm: cpFull ? cpLastDate || b.pagoEm || today : null,
-        atualizadoEm: today,
-      };
-      return updatedCounterpartBill;
-    }
-    return b;
-  });
+  const nextBills = bills.map((b) => (b.id === updatedBill.id ? updatedBill : b));
 
   return {
     ok: true,
     updatedBill,
-    updatedCounterpartBill,
+    updatedCounterpartBill: null,
     nextBills,
   };
 };
 
 export interface SettleBillInput {
   billId: string;
+  expectedClientId?: string;
   amount: number;
   settledDate: string;
   forma?: string;
@@ -586,13 +513,12 @@ const buildRealizedCashEntryForSettlement = (
     : bill.descricao,
   contraparte: bill.contraparte,
   contraparteDoc: bill.contraparteDoc,
-  documentoRef: settlement.reciboNumero || bill.documentoRef || bill.intercompanyOpId,
+  documentoRef: settlement.reciboNumero || bill.documentoRef,
   forma: settlement.forma || bill.formaPagamento || 'Pix',
   valor: roundCurrency(settlement.valor),
   origem: 'empresa',
   billId: bill.id,
   settlementId: settlement.id,
-  intercompanyOpId: bill.intercompanyOpId,
   baixadoPor: settlement.baixadoPor || bill.baixadoPor,
   baixadoEmIso: settlement.baixadoEmIso || bill.baixadoEmIso,
   observacoes:
@@ -600,15 +526,14 @@ const buildRealizedCashEntryForSettlement = (
     `Liquidação ${
       roundCurrency(settlement.valor) < roundCurrency(bill.valor) ? 'parcial' : 'total'
     } de ${bill.tipo === 'receber' ? 'Contas a Receber' : 'Contas a Pagar'}${
-      bill.intercompanyOpId ? ` · ${bill.intercompanyOpId}` : ''
-    }${settlement.baixadoPor ? ` · Baixado por: ${settlement.baixadoPor}` : ''}`,
+      settlement.baixadoPor ? ` · Baixado por: ${settlement.baixadoPor}` : ''
+    }`,
 });
 
 /**
- * Settles a bill (full OR partial), records ONLY the actually settled amount in
- * the Realized Cash Flow on the effective settlement date, updates remaining open
- * balance, and automatically synchronizes any linked intercompany counterpart bill
- * and its Realized Cash Flow!
+ * Settles a bill (full OR partial) strictly within its owning company (`target.cli`),
+ * recording ONLY the settled amount in THIS company's Realized Cash Flow on the
+ * effective settlement date. NEVER modifies any other company's bills or cash flow.
  */
 export const settleBillWithSync = (
   state: Pick<AppState, 'clientFinancialBills' | 'bookkeepingEntries'>,
@@ -621,6 +546,12 @@ export const settleBillWithSync = (
   const target = bills.find((b) => b.id === input.billId);
   if (!target) {
     return { ok: false, error: 'Conta não encontrada.' };
+  }
+  if (input.expectedClientId && target.cli !== input.expectedClientId) {
+    return {
+      ok: false,
+      error: 'Acesso negado: esta conta pertence a outra empresa e não pode ser baixada.',
+    };
   }
   if (target.canceladoEm) {
     return { ok: false, error: 'Não é possível baixar uma conta cancelada.' };
@@ -692,88 +623,13 @@ export const settleBillWithSync = (
     );
   }
 
-  // Bilateral Intercompany Synchronization (Empresa B pays -> Empresa A receives, and vice versa)
-  let updatedCounterpartBill: ClientFinancialBill | null = null;
-  const counterpart =
-    target.linkedBillId
-      ? bills.find((b) => b.id === target.linkedBillId && !b.canceladoEm)
-      : target.intercompanyOpId
-        ? bills.find(
-            (b) =>
-              b.id !== target.id &&
-              b.intercompanyOpId === target.intercompanyOpId &&
-              !b.canceladoEm,
-          )
-        : undefined;
-
-  if (counterpart) {
-    const counterpartRemaining = getBillRemainingAmount(counterpart);
-    const syncedAmount = roundCurrency(Math.min(effectiveAmount, counterpartRemaining));
-    if (syncedAmount > 0.005) {
-      // Avoid creating a manual cash entry when counterpart is an APEX ledger mirror (`led-pb-*`),
-      // because APEX's Livro Caixa is authoritatively synced via `syncFinancialIntegration` (`bk-rec-*`).
-      const shouldSyncCounterpartCash =
-        shouldSyncCash && !counterpart.id.startsWith('led-pb-');
-      const mirrorCashId = shouldSyncCounterpartCash ? uid() : undefined;
-      const mirrorSettlement: ClientBillSettlement = {
-        id: `ic-set-${settlementId}`,
-        data: input.settledDate,
-        valor: syncedAmount,
-        forma: input.forma || counterpart.formaPagamento || 'Pix',
-        obs: `Sincronizado automaticamente via operação interempresas ${
-          counterpart.intercompanyOpId || ''
-        }`.trim(),
-        cashEntryId: mirrorCashId,
-        syncedFromIntercompany: true,
-        ...(settledBy ? { baixadoPor: settledBy } : {}),
-        baixadoEmIso: settledAtIso,
-        ...(input.reciboNumero ? { reciboNumero: input.reciboNumero } : {}),
-      };
-      const nextMirrorBaixas = [...getBillSettlements(counterpart), mirrorSettlement];
-      const nextMirrorPaid = roundCurrency(
-        nextMirrorBaixas.reduce((acc, s) => acc + (Number(s.valor) || 0), 0),
-      );
-      const mirrorFullyPaid = nextMirrorPaid >= roundCurrency(counterpart.valor) - 0.005;
-
-      updatedCounterpartBill = {
-        ...counterpart,
-        baixas: nextMirrorBaixas,
-        valorPago: nextMirrorPaid,
-        pagoEm: mirrorFullyPaid ? input.settledDate : null,
-        ...(settledBy ? { baixadoPor: settledBy } : {}),
-        baixadoEmIso: settledAtIso,
-        formaPagamento: input.forma || counterpart.formaPagamento,
-        atualizadoEm: today,
-        cashEntryId: mirrorCashId || counterpart.cashEntryId,
-        ...(input.reciboNumero ? { reciboNumero: input.reciboNumero } : {}),
-      };
-
-      if (shouldSyncCounterpartCash && mirrorCashId) {
-        createdCashEntries.push(
-          buildRealizedCashEntryForSettlement(
-            updatedCounterpartBill,
-            mirrorSettlement,
-            mirrorCashId,
-          ),
-        );
-      }
-    }
-  }
-
-  const nextBills = bills.map((b) => {
-    if (b.id === updatedBill.id) return updatedBill;
-    if (updatedCounterpartBill && b.id === updatedCounterpartBill.id) {
-      return updatedCounterpartBill;
-    }
-    return b;
-  });
-
+  const nextBills = bills.map((b) => (b.id === updatedBill.id ? updatedBill : b));
   const nextBookkeepingEntries = [...createdCashEntries, ...entries];
 
   return {
     ok: true,
     updatedBill,
-    updatedCounterpartBill,
+    updatedCounterpartBill: null,
     createdSettlement: primarySettlement,
     createdCashEntries,
     nextBills,
@@ -783,13 +639,14 @@ export const settleBillWithSync = (
 
 /**
  * Reverses a specific partial/full settlement (or all settlements when settlementId
- * is omitted), removes its corresponding Realized Cash Flow entries, restores open
- * balance, and synchronizes the reversal on any linked intercompany counterpart.
+ * is omitted) strictly within the owning company (`target.cli`), removing ONLY this
+ * company's corresponding Realized Cash Flow entries. NEVER mutates any other company.
  */
 export const reverseBillSettlementWithSync = (
   state: Pick<AppState, 'clientFinancialBills' | 'bookkeepingEntries'>,
   opts: {
     billId: string;
+    expectedClientId?: string;
     settlementId?: string;
     refToday?: string;
   },
@@ -810,6 +667,12 @@ export const reverseBillSettlementWithSync = (
   const target = bills.find((b) => b.id === opts.billId);
   if (!target) {
     return { ok: false, error: 'Conta não encontrada para estorno.' };
+  }
+  if (opts.expectedClientId && target.cli !== opts.expectedClientId) {
+    return {
+      ok: false,
+      error: 'Acesso negado: esta conta pertence a outra empresa e não pode ser estornada.',
+    };
   }
 
   const currentBaixas = getBillSettlements(target);
@@ -853,72 +716,10 @@ export const reverseBillSettlementWithSync = (
     atualizadoEm: today,
   };
 
-  // Synchronize reversal on intercompany counterpart
-  let updatedCounterpartBill: ClientFinancialBill | null = null;
-  const counterpart = target.linkedBillId
-    ? bills.find((b) => b.id === target.linkedBillId)
-    : target.intercompanyOpId
-      ? bills.find((b) => b.id !== target.id && b.intercompanyOpId === target.intercompanyOpId)
-      : undefined;
-
-  if (counterpart) {
-    const mirrorBaixas = getBillSettlements(counterpart);
-    const mirrorRemoved = opts.settlementId
-      ? mirrorBaixas.filter(
-          (s) =>
-            s.id === `ic-set-${opts.settlementId}` ||
-            `ic-set-${s.id}` === opts.settlementId,
-        )
-      : mirrorBaixas;
-
-    // Fallback: if single settlement matched by date+amount
-    const effectiveMirrorRemoved =
-      mirrorRemoved.length > 0
-        ? mirrorRemoved
-        : opts.settlementId && removedSettlements[0]
-          ? mirrorBaixas.filter(
-              (s) =>
-                s.data === removedSettlements[0].data &&
-                Math.abs(roundCurrency(s.valor) - roundCurrency(removedSettlements[0].valor)) < 0.01,
-            ).slice(-1)
-          : [];
-
-    const mirrorRemovedIds = new Set(effectiveMirrorRemoved.map((s) => s.id));
-    effectiveMirrorRemoved.forEach((s) => {
-      removedSettlementIds.add(s.id);
-      if (s.cashEntryId) removedCashIds.add(s.cashEntryId);
-    });
-    if (!opts.settlementId && counterpart.cashEntryId) {
-      removedCashIds.add(counterpart.cashEntryId);
-    }
-
-    const nextMirrorBaixas = mirrorBaixas.filter((s) => !mirrorRemovedIds.has(s.id));
-    const nextMirrorPaid = roundCurrency(
-      nextMirrorBaixas.reduce((acc, s) => acc + (Number(s.valor) || 0), 0),
-    );
-    const mirrorFullyPaid = nextMirrorPaid >= roundCurrency(counterpart.valor) - 0.005;
-
-    updatedCounterpartBill = {
-      ...counterpart,
-      baixas: nextMirrorBaixas,
-      valorPago: nextMirrorPaid,
-      pagoEm: mirrorFullyPaid
-        ? nextMirrorBaixas[nextMirrorBaixas.length - 1]?.data || null
-        : null,
-      cashEntryId: nextMirrorBaixas[nextMirrorBaixas.length - 1]?.cashEntryId,
-      atualizadoEm: today,
-    };
-  }
-
-  const nextBills = bills.map((b) => {
-    if (b.id === updatedBill.id) return updatedBill;
-    if (updatedCounterpartBill && b.id === updatedCounterpartBill.id) {
-      return updatedCounterpartBill;
-    }
-    return b;
-  });
+  const nextBills = bills.map((b) => (b.id === updatedBill.id ? updatedBill : b));
 
   const nextBookkeepingEntries = entries.filter((entry) => {
+    if (entry.cli !== target.cli) return true;
     if (removedCashIds.has(entry.id)) return false;
     if (entry.settlementId && removedSettlementIds.has(entry.settlementId)) return false;
     return true;
@@ -927,7 +728,7 @@ export const reverseBillSettlementWithSync = (
   return {
     ok: true,
     updatedBill,
-    updatedCounterpartBill,
+    updatedCounterpartBill: null,
     removedCashEntryIds: Array.from(removedCashIds),
     nextBills,
     nextBookkeepingEntries,
@@ -935,14 +736,15 @@ export const reverseBillSettlementWithSync = (
 };
 
 /**
- * Cancels a bill (preserving history via soft cancellation), reverses any settled
- * cash entries automatically, and propagates cancellation to any linked intercompany
- * counterpart so AP and AR stay 100% consistent.
+ * Cancels a bill strictly within its owning company (`target.cli`), preserving
+ * history via soft cancellation and reversing ONLY this company's realized cash entries.
+ * NEVER cancels or alters any record belonging to another company.
  */
 export const cancelBillWithSync = (
   state: Pick<AppState, 'clientFinancialBills' | 'bookkeepingEntries'>,
   opts: {
     billId: string;
+    expectedClientId?: string;
     reason?: string;
     refToday?: string;
   },
@@ -963,15 +765,21 @@ export const cancelBillWithSync = (
   if (!target) {
     return { ok: false, error: 'Conta não encontrada para cancelamento.' };
   }
+  if (opts.expectedClientId && target.cli !== opts.expectedClientId) {
+    return {
+      ok: false,
+      error: 'Acesso negado: esta conta pertence a outra empresa e não pode ser cancelada.',
+    };
+  }
   if (target.canceladoEm) {
     return { ok: false, error: 'Esta conta já foi cancelada.' };
   }
 
-  // First reverse any settled amounts so cash flow realized balances remain 100% accurate
+  // First reverse any settled amounts strictly within THIS company
   if (getBillPaidAmount(target) > 0.005) {
     const rev = reverseBillSettlementWithSync(
       { clientFinancialBills: workingBills, bookkeepingEntries: workingEntries },
-      { billId: target.id, refToday: today },
+      { billId: target.id, expectedClientId: target.cli, refToday: today },
     );
     if (rev.ok) {
       workingBills = rev.nextBills;
@@ -981,8 +789,6 @@ export const cancelBillWithSync = (
 
   const reason = (opts.reason || 'Cancelamento operacional').trim();
   let cancelledBill!: ClientFinancialBill;
-  let cancelledCounterpartBill: ClientFinancialBill | null = null;
-  let cancelledCounterpartId: string | null = null;
 
   const nextBills = workingBills.map((b) => {
     if (b.id === target.id) {
@@ -997,38 +803,18 @@ export const cancelBillWithSync = (
       };
       return cancelledBill;
     }
-    if (
-      (target.linkedBillId && b.id === target.linkedBillId) ||
-      (target.intercompanyOpId && b.intercompanyOpId === target.intercompanyOpId && b.id !== target.id)
-    ) {
-      cancelledCounterpartId = b.id;
-      cancelledCounterpartBill = {
-        ...b,
-        canceladoEm: today,
-        motivoCancelamento: `Cancelado via sincronização interempresas: ${reason}`,
-        pagoEm: null,
-        valorPago: 0,
-        baixas: [],
-        atualizadoEm: today,
-      };
-      return cancelledCounterpartBill;
-    }
     return b;
   });
 
-  // Also purge any stray realized cash entries tied to cancelled bills
-  const cancelledIds = new Set<string>([
-    target.id,
-    ...(cancelledCounterpartId ? [cancelledCounterpartId] : []),
-  ]);
+  // Purge any stray realized cash entries tied to THIS bill in THIS company only
   const nextBookkeepingEntries = workingEntries.filter(
-    (entry) => !(entry.billId && cancelledIds.has(entry.billId)),
+    (entry) => !(entry.cli === target.cli && entry.billId === target.id),
   );
 
   return {
     ok: true,
     cancelledBill,
-    cancelledCounterpartBill,
+    cancelledCounterpartBill: null,
     nextBills,
     nextBookkeepingEntries,
   };

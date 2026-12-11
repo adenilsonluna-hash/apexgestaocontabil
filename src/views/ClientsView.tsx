@@ -201,10 +201,16 @@ const SIT_MAP = {
   inativo: { tone: 'neutral' as const, label: 'Inativo' },
 };
 
-const REQ_STATUS_MAP = {
-  pendente: { tone: 'warning' as const, label: 'Pendente' },
-  aprovado: { tone: 'success' as const, label: 'Aprovado' },
-  bloqueado: { tone: 'danger' as const, label: 'Bloqueado' },
+const REQ_STATUS_MAP: Record<
+  PortalRequest['status'],
+  { tone: 'warning' | 'neutral' | 'success' | 'danger'; label: string }
+> = {
+  pendente: { tone: 'warning', label: 'Pendente de análise' },
+  em_analise: { tone: 'neutral', label: 'Em análise' },
+  aguardando_complementacao: { tone: 'warning', label: 'Aguardando dados' },
+  aprovado: { tone: 'success', label: 'Aprovada' },
+  indeferido: { tone: 'danger', label: 'Indeferida' },
+  bloqueado: { tone: 'danger', label: 'Indeferida' },
 };
 
 export function ClientsView({
@@ -1154,7 +1160,13 @@ export function ClientsView({
       return;
     }
     setReviewReq(req);
-    setRStatus(req.status);
+    setRStatus(
+      req.status === 'aprovado'
+        ? 'aprovado'
+        : req.status === 'indeferido' || req.status === 'bloqueado'
+          ? 'bloqueado'
+          : 'pendente',
+    );
     setRClientId(req.cli || req.empresaOrigemLinkId || '__new__');
     setRPerms({ ...DEFAULT_PERMISSIONS, ...req.perm });
   };
@@ -1237,16 +1249,14 @@ export function ClientsView({
         clientsForApproval = [...clientsForApproval, newCli];
       }
 
-      let fallbackCredentials:
-        | { salt: string; h: string; mustChangePassword?: boolean }
-        | undefined;
-      let generatedTempPass = '';
-      if (!reviewReq.passwordSalt || !reviewReq.passwordHash) {
-        generatedTempPass = generateTemporaryPassword(10);
-        const salt = uid() + uid();
-        const h = await hashPassword(generatedTempPass, salt);
-        fallbackCredentials = { salt, h, mustChangePassword: true };
-      }
+      const salt = uid() + uid();
+      const h = await hashPassword('123456', salt);
+      const fallbackCredentials = {
+        salt,
+        h,
+        mustChangePassword: true,
+        firstAccessPending: true,
+      };
 
       const approval = approveExternalUserRequest({
         actorRole: currentUserRole,
@@ -1299,9 +1309,7 @@ export function ClientsView({
       });
       setReviewReq(null);
       onNotify(
-        generatedTempPass
-          ? `Usuário ${approval.member.nome} liberado para ${approval.company.nome}. Senha temporária inicial: ${generatedTempPass}`
-          : `Usuário externo ${approval.member.nome} liberado e vinculado à empresa ${approval.company.nome}.`,
+        `Usuário externo ${approval.member.nome} liberado e vinculado à empresa ${approval.company.nome}. No primeiro acesso, será exigida confirmação por SMS ou e-mail e criação de nova senha pessoal.`,
         true,
       );
       return;
