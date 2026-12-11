@@ -7,6 +7,7 @@ import {
   dispatchAccessApprovedNotifications,
   dispatchFirstAccessVerificationCode,
   FIRST_ACCESS_OTP_TTL_MS,
+  getVerificationDeliveryConfigStatus,
   isSafeExternalWebhookUrl,
   markFirstAccessResendCooldown,
   resetFirstAccessSecurityStoresForTests,
@@ -368,4 +369,69 @@ test('Master-assisted first-access OTP verifies with or without explicit token, 
     nowMs: baseNow + 3000,
   });
   assert.equal(replay.ok, false);
+});
+
+test('Brevo and SendGrid providers deliver email verification codes and status snapshot never leaks secrets', async () => {
+  resetFirstAccessSecurityStoresForTests();
+  const calledUrls: string[] = [];
+  const fakeFetch = (async (input: string | URL | Request) => {
+    calledUrls.push(String(input));
+    return new Response(JSON.stringify({ messageId: 'ok-1' }), { status: 201 });
+  }) as typeof fetch;
+
+  await withTempEnv(
+    {
+      RESEND_API_KEY: undefined,
+      BREVO_API_KEY: 'xkeysib-super-secret-brevo-token-123456',
+      SENDGRID_API_KEY: undefined,
+      EMAIL_WEBHOOK_URL: undefined,
+      RECOVERY_FROM_EMAIL: 'APEX <contato@apex.com.br>',
+    },
+    async () => {
+      const status = getVerificationDeliveryConfigStatus();
+      assert.equal(status.email.configured, true);
+      assert.equal(status.email.activeProvider, 'brevo');
+      assert.equal(JSON.stringify(status).includes('xkeysib-'), false);
+
+      const res = await dispatchFirstAccessVerificationCode({
+        channel: 'email',
+        destinationNormalized: 'cliente@empresa.com.br',
+        userName: 'João Cliente',
+        officeName: 'APEX',
+        code: '778899',
+        fetchImpl: fakeFetch,
+      });
+      assert.equal(res.delivered, true);
+      assert.equal(res.provider, 'brevo');
+      assert.ok(calledUrls.includes('https://api.brevo.com/v3/smtp/email'));
+    },
+  );
+
+  await withTempEnv(
+    {
+      RESEND_API_KEY: undefined,
+      BREVO_API_KEY: undefined,
+      SENDGRID_API_KEY: 'SG.super_secret_sendgrid_key_1234567890',
+      EMAIL_WEBHOOK_URL: undefined,
+      RECOVERY_FROM_EMAIL: 'APEX <contato@apex.com.br>',
+    },
+    async () => {
+      const status = getVerificationDeliveryConfigStatus();
+      assert.equal(status.email.configured, true);
+      assert.equal(status.email.activeProvider, 'sendgrid');
+      assert.equal(JSON.stringify(status).includes('SG.super'), false);
+
+      const res = await dispatchFirstAccessVerificationCode({
+        channel: 'email',
+        destinationNormalized: 'cliente@empresa.com.br',
+        userName: 'João Cliente',
+        officeName: 'APEX',
+        code: '778899',
+        fetchImpl: fakeFetch,
+      });
+      assert.equal(res.delivered, true);
+      assert.equal(res.provider, 'sendgrid');
+      assert.ok(calledUrls.includes('https://api.sendgrid.com/v3/mail/send'));
+    },
+  );
 });

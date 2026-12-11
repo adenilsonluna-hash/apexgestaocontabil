@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
-import { sendWhatsappTextMessage } from './whatsappQrService.ts';
+import {
+  sendEmailViaConfiguredProvider,
+  sendSmsViaConfiguredProvider,
+} from './verificationDelivery.ts';
 
 export type ServerRecoveryChannel = 'email' | 'phone';
 
@@ -241,7 +244,15 @@ const escapeHtml = (raw: string): string =>
 
 export interface DispatchRecoveryCodeResult {
   delivered: boolean;
-  deliveryProvider: 'whatsapp' | 'resend' | 'none';
+  deliveryProvider:
+    | 'whatsapp'
+    | 'twilio'
+    | 'webhook'
+    | 'resend'
+    | 'brevo'
+    | 'sendgrid'
+    | 'email_webhook'
+    | 'none';
   detail: string;
 }
 
@@ -258,51 +269,33 @@ export const dispatchRecoveryCode = async (opts: {
     .slice(0, 120);
 
   if (opts.channel === 'phone') {
-    const phoneWithCountry = opts.destinationNormalized.startsWith('55')
-      ? opts.destinationNormalized
-      : `55${opts.destinationNormalized}`;
     const text =
       `*${safeOfficeName} — Recuperação de Senha*\n\n` +
       `Olá, ${safeUserName}.\n` +
       `Seu código de verificação é: *${opts.code}*\n\n` +
       `Válido por 15 minutos. Se você não solicitou esta recuperação, ignore esta mensagem e avise o Auditor Master.`;
-    try {
-      const wa = await sendWhatsappTextMessage(phoneWithCountry, text);
-      if (wa.ok) {
-        return {
-          delivered: true,
-          deliveryProvider: 'whatsapp',
-          detail: 'Código enviado para o WhatsApp/celular cadastrado.',
-        };
-      }
+    const res = await sendSmsViaConfiguredProvider({
+      toPhoneBr: opts.destinationNormalized,
+      message: text,
+    });
+    if (res.delivered) {
+      const provider: DispatchRecoveryCodeResult['deliveryProvider'] =
+        res.provider === 'twilio' || res.provider === 'webhook' || res.provider === 'whatsapp'
+          ? res.provider
+          : 'whatsapp';
       return {
-        delivered: false,
-        deliveryProvider: 'none',
-        detail:
-          'O WhatsApp do escritório não está conectado neste ambiente para envio automático. Caso não consiga recuperar agora, envie uma solicitação de revogação ao Auditor Master.',
-      };
-    } catch {
-      return {
-        delivered: false,
-        deliveryProvider: 'none',
-        detail:
-          'Não foi possível contatar o serviço de WhatsApp neste momento. Você pode solicitar a revogação da senha diretamente ao Auditor Master.',
+        delivered: true,
+        deliveryProvider: provider,
+        detail: res.detail,
       };
     }
-  }
-
-  const resendKey = process.env.RESEND_API_KEY?.trim();
-  if (!resendKey) {
     return {
       delivered: false,
       deliveryProvider: 'none',
-      detail:
-        'O servidor de envio de e-mail (RESEND_API_KEY) ainda não foi configurado neste ambiente. Caso não consiga recuperar pelo celular, envie uma solicitação de revogação ao Auditor Master.',
+      detail: res.detail,
     };
   }
 
-  const fromEmail =
-    process.env.RECOVERY_FROM_EMAIL?.trim() || 'APEX Gestão Contábil <onboarding@resend.dev>';
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #0f172a;">
       <h2 style="color: #0d9488; margin-bottom: 8px;">${escapeHtml(safeOfficeName)}</h2>
@@ -314,40 +307,33 @@ export const dispatchRecoveryCode = async (opts: {
       <p style="font-size: 12px; color: #64748b;">Se você não fez esta solicitação, desconsidere este e-mail e comunique o Auditor Master.</p>
     </div>
   `;
+  const text = `${safeOfficeName} — Código de verificação: ${opts.code}. Válido por 15 minutos.`;
 
-  try {
-    const response = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${resendKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: fromEmail,
-        to: [opts.destinationNormalized],
-        subject: `${safeOfficeName} — Código de recuperação de senha`,
-        html,
-      }),
-    });
-    if (response.ok) {
-      return {
-        delivered: true,
-        deliveryProvider: 'resend',
-        detail: 'Código de recuperação enviado para o e-mail cadastrado.',
-      };
-    }
+  const res = await sendEmailViaConfiguredProvider({
+    toEmail: opts.destinationNormalized,
+    subject: `${safeOfficeName} — Código de recuperação de senha`,
+    html,
+    text,
+  });
+
+  if (res.delivered) {
+    const provider: DispatchRecoveryCodeResult['deliveryProvider'] =
+      res.provider === 'resend' ||
+      res.provider === 'brevo' ||
+      res.provider === 'sendgrid' ||
+      res.provider === 'email_webhook'
+        ? res.provider
+        : 'resend';
     return {
-      delivered: false,
-      deliveryProvider: 'none',
-      detail:
-        'O provedor de e-mail recusou o envio neste momento. Tente pelo celular cadastrado ou solicite a revogação ao Auditor Master.',
-    };
-  } catch {
-    return {
-      delivered: false,
-      deliveryProvider: 'none',
-      detail:
-        'Falha de conexão ao enviar o e-mail de recuperação. Você pode solicitar a revogação diretamente ao Auditor Master.',
+      delivered: true,
+      deliveryProvider: provider,
+      detail: res.detail,
     };
   }
+
+  return {
+    delivered: false,
+    deliveryProvider: 'none',
+    detail: res.detail,
+  };
 };

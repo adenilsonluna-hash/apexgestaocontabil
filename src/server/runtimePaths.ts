@@ -50,16 +50,43 @@ export function resolveConfiguredCronSecret(
 }
 
 /**
- * Normalizes incoming request URLs inside Vercel catch-all `/api/[...route]`
- * serverless functions so Express routes mounted under `/api/*` always match.
+ * Normalizes incoming request URLs inside Vercel `/api/index` (and legacy catch-all)
+ * serverless functions so Express routes mounted under `/api/*` always match —
+ * whether Vercel preserves the original `/api/...` URL or rewrites it to
+ * `/api/index?__apex_api_path=<subpath>`.
  */
 export function normalizeVercelApiUrl(rawUrl?: string | null): string {
   const value = String(rawUrl || '').trim();
   if (!value || value === '/') return '/api';
-  if (value.startsWith('/api/') || value === '/api' || value.startsWith('/api?')) {
-    return value;
+
+  const qIdx = value.indexOf('?');
+  const rawPathname = qIdx >= 0 ? value.slice(0, qIdx) : value;
+  const rawQuery = qIdx >= 0 ? value.slice(qIdx + 1) : '';
+  const params = new URLSearchParams(rawQuery);
+  const rewrittenSubpath = params.get('__apex_api_path');
+
+  if (rewrittenSubpath !== null) {
+    params.delete('__apex_api_path');
+    const cleanSubpath = rewrittenSubpath
+      .replace(/^\/+/, '')
+      .split('/')
+      .filter((seg) => seg && seg !== '.' && seg !== '..')
+      .join('/');
+    const basePath = cleanSubpath ? `/api/${cleanSubpath}` : '/api';
+    const remainingQuery = params.toString();
+    return remainingQuery ? `${basePath}?${remainingQuery}` : basePath;
   }
-  return value.startsWith('/') ? `/api${value}` : `/api/${value}`;
+
+  const normalizedPath =
+    rawPathname === '/api/index' || rawPathname === '/index'
+      ? '/api'
+      : rawPathname.startsWith('/api/') || rawPathname === '/api'
+        ? rawPathname
+        : rawPathname.startsWith('/')
+          ? `/api${rawPathname}`
+          : `/api/${rawPathname}`;
+
+  return rawQuery ? `${normalizedPath}?${rawQuery}` : normalizedPath;
 }
 
 export interface ResolvedDatabasePoolConfig {

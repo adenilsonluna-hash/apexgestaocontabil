@@ -8,6 +8,8 @@ export type FirstAccessChannel = 'email' | 'sms' | 'master_assisted';
 export type DeliveryStatus = 'sent' | 'provider_unconfigured' | 'failed';
 export type AllowedProviderId =
   | 'resend'
+  | 'brevo'
+  | 'sendgrid'
   | 'email_webhook'
   | 'twilio'
   | 'webhook'
@@ -503,6 +505,144 @@ export interface ProviderDeliveryResult {
   record: DeliveryAttemptRecord;
 }
 
+const parseSenderIdentity = (rawFrom: string): { name: string; email: string } => {
+  const trimmed = String(rawFrom || '').trim();
+  const angleMatch = trimmed.match(/^(.+?)\s*<([^<>\s]+@[^<>\s]+)>$/);
+  if (angleMatch) {
+    return {
+      name: angleMatch[1].replace(/^["']|["']$/g, '').trim() || 'APEX Portal',
+      email: angleMatch[2].trim(),
+    };
+  }
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) {
+    return { name: 'APEX Portal', email: trimmed };
+  }
+  return { name: 'APEX Portal', email: 'onboarding@resend.dev' };
+};
+
+export interface VerificationDeliveryConfigStatus {
+  apiOnline: true;
+  serverlessRuntime: boolean;
+  signingSecretConfigured: boolean;
+  email: {
+    configured: boolean;
+    activeProvider: 'resend' | 'brevo' | 'sendgrid' | 'email_webhook' | 'none';
+    fromEmailConfigured: boolean;
+    fromEmailMasked: string | null;
+    warning: string | null;
+  };
+  sms: {
+    configured: boolean;
+    activeProvider: 'twilio' | 'webhook' | 'whatsapp_fallback';
+    warning: string | null;
+  };
+}
+
+export const getVerificationDeliveryConfigStatus = (
+  env: Record<string, string | undefined> = process.env,
+): VerificationDeliveryConfigStatus => {
+  const resendKey = env.RESEND_API_KEY?.trim();
+  const hasValidResendKey = Boolean(resendKey && /^re_[A-Za-z0-9_-]{8,}$/.test(resendKey));
+  const brevoKey = env.BREVO_API_KEY?.trim();
+  const hasValidBrevoKey = Boolean(brevoKey && brevoKey.length >= 16);
+  const sendgridKey = env.SENDGRID_API_KEY?.trim();
+  const hasValidSendgridKey = Boolean(sendgridKey && /^SG\.[A-Za-z0-9._-]{12,}$/.test(sendgridKey));
+  const emailWebhookUrl = env.EMAIL_WEBHOOK_URL?.trim();
+  const hasValidEmailWebhook = Boolean(emailWebhookUrl && isSafeExternalWebhookUrl(emailWebhookUrl));
+
+  let activeEmailProvider: VerificationDeliveryConfigStatus['email']['activeProvider'] = 'none';
+  let emailWarning: string | null = null;
+  if (hasValidResendKey) {
+    activeEmailProvider = 'resend';
+  } else if (hasValidBrevoKey) {
+    activeEmailProvider = 'brevo';
+  } else if (hasValidSendgridKey) {
+    activeEmailProvider = 'sendgrid';
+  } else if (hasValidEmailWebhook) {
+    activeEmailProvider = 'email_webhook';
+  } else if (resendKey) {
+    emailWarning =
+      'RESEND_API_KEY foi preenchida com formato inválido (chaves válidas da Resend começam com "re_").';
+  } else if (sendgridKey) {
+    emailWarning =
+      'SENDGRID_API_KEY foi preenchida com formato inválido (chaves válidas do SendGrid começam com "SG.").';
+  } else if (emailWebhookUrl) {
+    emailWarning =
+      'EMAIL_WEBHOOK_URL exige uma URL HTTPS pública válida.';
+  }
+
+  const rawFromEmail = env.RECOVERY_FROM_EMAIL?.trim() || '';
+  const parsedFrom = rawFromEmail ? parseSenderIdentity(rawFromEmail) : null;
+  const fromEmailConfigured = Boolean(rawFromEmail && parsedFrom?.email);
+  const fromEmailMasked = fromEmailConfigured && parsedFrom ? maskEmailAddress(parsedFrom.email) : null;
+
+  if (
+    (activeEmailProvider === 'brevo' || activeEmailProvider === 'sendgrid') &&
+    !fromEmailConfigured
+  ) {
+    emailWarning =
+      'Configure também RECOVERY_FROM_EMAIL com o endereço remetente verificado no provedor.';
+  }
+
+  const configuredSmsProvider = sanitizeSmsProviderName(env.SMS_PROVIDER);
+  const twilioSid = env.TWILIO_ACCOUNT_SID?.trim();
+  const twilioToken = env.TWILIO_AUTH_TOKEN?.trim();
+  const twilioFrom = env.TWILIO_FROM_NUMBER?.trim();
+  const hasValidTwilioSid = Boolean(twilioSid && /^AC[A-Za-z0-9]{6,}$/.test(twilioSid));
+  const useTwilio =
+    (configuredSmsProvider === 'twilio' || (!configuredSmsProvider && hasValidTwilioSid)) &&
+    Boolean(hasValidTwilioSid && twilioToken && twilioFrom);
+
+  const smsWebhookUrl = env.SMS_WEBHOOK_URL?.trim();
+  const hasValidSmsWebhook = Boolean(smsWebhookUrl && isSafeExternalWebhookUrl(smsWebhookUrl));
+  const useSmsWebhook =
+    (configuredSmsProvider === 'webhook' || (!configuredSmsProvider && !useTwilio && hasValidSmsWebhook)) &&
+    hasValidSmsWebhook;
+
+  let activeSmsProvider: VerificationDeliveryConfigStatus['sms']['activeProvider'] =
+    'whatsapp_fallback';
+  let smsWarning: string | null = null;
+  if (useTwilio) {
+    activeSmsProvider = 'twilio';
+  } else if (useSmsWebhook) {
+    activeSmsProvider = 'webhook';
+  } else if (twilioSid && !hasValidTwilioSid) {
+    smsWarning = 'TWILIO_ACCOUNT_SID inválido (deve iniciar com "AC").';
+  } else if (smsWebhookUrl && !hasValidSmsWebhook) {
+    smsWarning = 'SMS_WEBHOOK_URL exige uma URL HTTPS pública válida.';
+  }
+
+  const signingSecretConfigured = Boolean(
+    (env.RECOVERY_SIGNING_SECRET?.trim()?.length || 0) >= 16 ||
+      (env.API_VAULT_SECRET?.trim()?.length || 0) >= 16 ||
+      (env.CERT_VAULT_SECRET?.trim()?.length || 0) >= 16,
+  );
+  const serverlessRuntime = Boolean(
+    env.VERCEL === '1' ||
+      env.VERCEL === 'true' ||
+      env.VERCEL_ENV?.trim() ||
+      env.AWS_LAMBDA_FUNCTION_NAME?.trim(),
+  );
+
+  return {
+    apiOnline: true,
+    serverlessRuntime,
+    signingSecretConfigured,
+    email: {
+      configured: activeEmailProvider !== 'none',
+      activeProvider: activeEmailProvider,
+      fromEmailConfigured,
+      fromEmailMasked,
+      warning: emailWarning,
+    },
+    sms: {
+      configured: activeSmsProvider === 'twilio' || activeSmsProvider === 'webhook',
+      activeProvider: activeSmsProvider,
+      warning: smsWarning,
+    },
+  };
+};
+
 export const sendEmailViaConfiguredProvider = async (opts: {
   toEmail: string;
   subject: string;
@@ -514,12 +654,141 @@ export const sendEmailViaConfiguredProvider = async (opts: {
   const masked = maskEmailAddress(opts.toEmail);
   const resendKey = process.env.RESEND_API_KEY?.trim();
   const hasValidResendKey = Boolean(resendKey && /^re_[A-Za-z0-9_-]{8,}$/.test(resendKey));
+  const brevoKey = process.env.BREVO_API_KEY?.trim();
+  const hasValidBrevoKey = Boolean(brevoKey && brevoKey.length >= 16);
+  const sendgridKey = process.env.SENDGRID_API_KEY?.trim();
+  const hasValidSendgridKey = Boolean(sendgridKey && /^SG\.[A-Za-z0-9._-]{12,}$/.test(sendgridKey));
   const emailWebhookUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
   const emailApiKey = process.env.EMAIL_API_KEY?.trim();
   const fromEmail =
     process.env.RECOVERY_FROM_EMAIL?.trim() || 'APEX Portal <onboarding@resend.dev>';
+  const senderIdentity = parseSenderIdentity(fromEmail);
 
-  if (!hasValidResendKey && emailWebhookUrl) {
+  // 1. Brevo (Sendinblue) HTTP API when Resend is not configured
+  if (!hasValidResendKey && hasValidBrevoKey && brevoKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const response = await fetcher('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': brevoKey,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: senderIdentity.name, email: senderIdentity.email },
+          to: [{ email: opts.toEmail }],
+          subject: opts.subject,
+          htmlContent: opts.html,
+          textContent: opts.text,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (response.ok) {
+        const detail = `E-mail enviado com sucesso para ${masked}.`;
+        const record = recordDeliveryAttempt({
+          id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+          emIso: new Date().toISOString(),
+          canal: 'email',
+          destinoMascarado: masked,
+          status: 'sent',
+          provider: 'brevo',
+          detalhe: detail,
+        });
+        return { delivered: true, status: 'sent', provider: 'brevo', detail, record };
+      }
+      const detail = `Provedor de e-mail (Brevo) recusou o envio (HTTP ${response.status}). Verifique BREVO_API_KEY e RECOVERY_FROM_EMAIL.`;
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'brevo',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'brevo', detail, record };
+    } catch {
+      const detail = 'Falha de comunicação com o provedor de e-mail (Brevo).';
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'brevo',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'brevo', detail, record };
+    }
+  }
+
+  // 2. SendGrid HTTP API when Resend & Brevo are not configured
+  if (!hasValidResendKey && !hasValidBrevoKey && hasValidSendgridKey && sendgridKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      const response = await fetcher('https://api.sendgrid.com/v3/mail/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sendgridKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: opts.toEmail }] }],
+          from: { name: senderIdentity.name, email: senderIdentity.email },
+          subject: opts.subject,
+          content: [
+            { type: 'text/plain', value: opts.text },
+            { type: 'text/html', value: opts.html },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (response.ok) {
+        const detail = `E-mail enviado com sucesso para ${masked}.`;
+        const record = recordDeliveryAttempt({
+          id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+          emIso: new Date().toISOString(),
+          canal: 'email',
+          destinoMascarado: masked,
+          status: 'sent',
+          provider: 'sendgrid',
+          detalhe: detail,
+        });
+        return { delivered: true, status: 'sent', provider: 'sendgrid', detail, record };
+      }
+      const detail = `Provedor de e-mail (SendGrid) recusou o envio (HTTP ${response.status}). Verifique SENDGRID_API_KEY e RECOVERY_FROM_EMAIL.`;
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'sendgrid',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'sendgrid', detail, record };
+    } catch {
+      const detail = 'Falha de comunicação com o provedor de e-mail (SendGrid).';
+      const record = recordDeliveryAttempt({
+        id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
+        emIso: new Date().toISOString(),
+        canal: 'email',
+        destinoMascarado: masked,
+        status: 'failed',
+        provider: 'sendgrid',
+        detalhe: detail,
+      });
+      return { delivered: false, status: 'failed', provider: 'sendgrid', detail, record };
+    }
+  }
+
+  // 3. Generic public HTTPS email webhook fallback
+  if (!hasValidResendKey && !hasValidBrevoKey && !hasValidSendgridKey && emailWebhookUrl) {
     if (!isSafeExternalWebhookUrl(emailWebhookUrl)) {
       const detail =
         'URL configurada em EMAIL_WEBHOOK_URL foi bloqueada por segurança (exige HTTPS público válido).';
@@ -593,8 +862,8 @@ export const sendEmailViaConfiguredProvider = async (opts: {
 
   if (!hasValidResendKey) {
     const detail = resendKey
-      ? 'A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com "re_"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master.'
-      : 'Provedor de e-mail não configurado neste ambiente (configure RESEND_API_KEY e RECOVERY_FROM_EMAIL ou utilize o código de confirmação do Auditor Master).';
+      ? 'A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com "re_"). Corrija a variável no servidor (ou configure BREVO_API_KEY / SENDGRID_API_KEY / EMAIL_WEBHOOK_URL) ou utilize o código de confirmação do Auditor Master.'
+      : 'Provedor de e-mail não configurado neste ambiente (configure RESEND_API_KEY, BREVO_API_KEY, SENDGRID_API_KEY ou EMAIL_WEBHOOK_URL + RECOVERY_FROM_EMAIL no servidor, ou utilize o código de confirmação do Auditor Master).';
     const record = recordDeliveryAttempt({
       id: `dlv-${crypto.randomBytes(6).toString('hex')}`,
       emIso: new Date().toISOString(),
@@ -973,4 +1242,38 @@ export const dispatchAccessApprovedNotifications = async (opts: {
   }
 
   return deliveries;
+};
+
+export const dispatchVerificationTestCode = async (opts: {
+  channel: 'email' | 'sms';
+  destinationNormalized: string;
+  officeName: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ProviderDeliveryResult> => {
+  const testCode = String(crypto.randomInt(100000, 1000000));
+  if (opts.channel === 'email') {
+    const safeOffice = escapeHtml(opts.officeName);
+    return sendEmailViaConfiguredProvider({
+      toEmail: opts.destinationNormalized,
+      subject: `[${opts.officeName}] Teste de envio de código de verificação`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0A1D3B">
+          <h2 style="margin-bottom:8px;color:#0A1D3B">Teste de Envio — ${safeOffice}</h2>
+          <p style="font-size:14px;line-height:1.6">Este é um envio de diagnóstico realizado pela tela de Configurações para validar o serviço de códigos de verificação.</p>
+          <div style="margin:20px 0;padding:16px;border-radius:12px;background:#F3F7FD;border:1px solid #D8E1EE;text-align:center;font-size:26px;font-weight:800;letter-spacing:6px;font-family:monospace;color:#0A1D3B">
+            ${testCode}
+          </div>
+          <p style="font-size:12px;color:#4A5E7A">Código ilustrativo de diagnóstico (não libera sessão nem altera senha).</p>
+        </div>
+      `,
+      text: `${opts.officeName} - Teste de envio de codigo de verificacao: ${testCode} (diagnostico, nao libera sessao).`,
+      fetchImpl: opts.fetchImpl,
+    });
+  }
+
+  return sendSmsViaConfiguredProvider({
+    toPhoneBr: opts.destinationNormalized,
+    message: `${opts.officeName}: teste de envio de codigo de verificacao (${testCode}). Apenas diagnostico.`,
+    fetchImpl: opts.fetchImpl,
+  });
 };

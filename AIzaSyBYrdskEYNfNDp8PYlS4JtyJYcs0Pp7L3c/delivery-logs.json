@@ -1,5 +1,41 @@
 [
   {
+    "id": "dlv-23378e184e2c",
+    "emIso": "2026-12-11T17:28:49.996Z",
+    "canal": "sms",
+    "destinoMascarado": "(11) 9****-7777",
+    "status": "provider_unconfigured",
+    "provider": "sms",
+    "detalhe": "Provedor de SMS/WhatsApp não configurado ou desconectado neste ambiente (configure Twilio/Webhook, conecte o WhatsApp do escritório ou utilize o código de confirmação do Auditor Master)."
+  },
+  {
+    "id": "dlv-facfc48364e8",
+    "emIso": "2026-12-11T17:28:49.990Z",
+    "canal": "email",
+    "destinoMascarado": "cl*****@empresa.com.br",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor (ou configure BREVO_API_KEY / SENDGRID_API_KEY / EMAIL_WEBHOOK_URL) ou utilize o código de confirmação do Auditor Master."
+  },
+  {
+    "id": "dlv-8bc503aae78e",
+    "emIso": "2026-12-11T17:28:43.374Z",
+    "canal": "email",
+    "destinoMascarado": "te***@empresa.com.br",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor (ou configure BREVO_API_KEY / SENDGRID_API_KEY / EMAIL_WEBHOOK_URL) ou utilize o código de confirmação do Auditor Master."
+  },
+  {
+    "id": "dlv-2301d1e4b6de",
+    "emIso": "2026-12-11T17:22:32.278Z",
+    "canal": "email",
+    "destinoMascarado": "te***@exemplo.com",
+    "status": "provider_unconfigured",
+    "provider": "resend",
+    "detalhe": "A chave configurada em RESEND_API_KEY não é uma chave Resend válida (deve iniciar com \"re_\"). Corrija a variável no servidor ou utilize o código de confirmação do Auditor Master."
+  },
+  {
     "id": "dlv-9d4feb563a5c",
     "emIso": "2026-12-11T13:53:13.958Z",
     "canal": "email",

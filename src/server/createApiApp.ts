@@ -9,8 +9,10 @@ import {
   createMasterAssistedFirstAccessCode,
   dispatchAccessApprovedNotifications,
   dispatchFirstAccessVerificationCode,
+  dispatchVerificationTestCode,
   type FirstAccessChannel,
   FIRST_ACCESS_RESEND_COOLDOWN_MS,
+  getVerificationDeliveryConfigStatus,
   isValidFirstAccessDestination,
   listDeliveryAttempts,
   markFirstAccessResendCooldown,
@@ -2818,6 +2820,78 @@ export function createApiApp(): express.Express {
     });
   });
 
+  app.get('/api/auth/verification/status', (_req, res) => {
+    return res.status(200).json({
+      ok: true,
+      ...getVerificationDeliveryConfigStatus(),
+    });
+  });
+
+  app.post('/api/auth/verification/test-dispatch', async (req, res) => {
+    if (!isSameOriginApiMutation(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Origem da requisição não autorizada para teste de envio.',
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const channel: 'email' | 'sms' | null =
+      body.channel === 'email' || body.channel === 'sms' ? body.channel : null;
+    const rawDestination = typeof body.destination === 'string' ? body.destination : '';
+    const officeName =
+      typeof body.officeName === 'string' && body.officeName.trim()
+        ? body.officeName.trim().slice(0, 140)
+        : 'APEX Inteligência Empresarial';
+
+    if (!channel) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Selecione o canal de teste (e-mail ou SMS).',
+      });
+    }
+
+    const destinationNormalized = normalizeFirstAccessDestination(channel, rawDestination);
+    if (!isValidFirstAccessDestination(channel, destinationNormalized)) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          channel === 'email'
+            ? 'Informe um endereço de e-mail válido para testar o envio.'
+            : 'Informe um número de celular brasileiro válido (com DDD) para testar o envio.',
+      });
+    }
+
+    const cooldownKey = `test-dispatch:${channel}:${destinationNormalized}`;
+    const cooldown = checkFirstAccessResendCooldown(cooldownKey);
+    if (!cooldown.allowed) {
+      return res.status(429).json({
+        ok: false,
+        retryAfterSec: cooldown.retryAfterSec,
+        error: `Aguarde ${cooldown.retryAfterSec} segundo(s) antes de repetir o teste para este destino.`,
+      });
+    }
+
+    const result = await dispatchVerificationTestCode({
+      channel,
+      destinationNormalized,
+      officeName,
+    });
+    markFirstAccessResendCooldown(cooldownKey, Date.now(), result.delivered ? 30_000 : 3_000);
+
+    return res.status(200).json({
+      ok: true,
+      delivered: result.delivered,
+      deliveryStatus: result.status,
+      provider: result.provider,
+      detail: result.detail,
+      maskedDestination:
+        channel === 'email'
+          ? maskEmailAddress(destinationNormalized)
+          : maskPhoneNumber(destinationNormalized),
+    });
+  });
+
   app.get('/api/notifications/delivery-logs', (_req, res) => {
     return res.status(200).json({
       ok: true,
@@ -2997,6 +3071,13 @@ export function createApiApp(): express.Express {
         error: 'Não foi possível gravar o arquivo de base no projeto.',
       });
     }
+  });
+
+  app.use('/api', (req, res) => {
+    return res.status(404).json({
+      ok: false,
+      error: `Rota de API não encontrada (${req.method} ${req.originalUrl}).`,
+    });
   });
 
   return app;

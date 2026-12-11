@@ -824,10 +824,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             [selectedOpt.channel]: data.retryAfterSec || 0,
           }));
         }
-        setError(
-          data.error ||
-            `Não foi possível enviar o código de verificação (HTTP ${response.status}). Tente o outro canal ou utilize o código do Auditor Master.`,
-        );
+        const fallbackErr =
+          response.status === 404
+            ? 'O serviço de envio de códigos (/api/auth/first-access/send-code) não respondeu nesta publicação (HTTP 404). Republique a versão atual na Vercel ou utilize o código do Auditor Master.'
+            : `Não foi possível enviar o código de verificação (HTTP ${response.status}). Tente o outro canal ou utilize o código do Auditor Master.`;
+        setError(data.error || fallbackErr);
         return;
       }
 

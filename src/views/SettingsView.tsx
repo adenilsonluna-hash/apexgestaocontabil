@@ -86,6 +86,7 @@ import { PdfFooterSettingsSection } from '../components/PdfFooterSettingsSection
 import { RadarNichesManager } from '../components/RadarNichesManager';
 import { ReceiptSettingsSection } from '../components/ReceiptSettingsSection';
 import { NotificationPreferencesScreen } from '../components/NotificationPreferencesScreen';
+import { VerificationDeliveryStatusCard } from '../components/VerificationDeliveryStatusCard';
 import { TaxDefaultsConfigSection } from '../components/TaxDefaultsConfigSection';
 import type {
   BrowserPushCategory,
@@ -880,22 +881,29 @@ export function SettingsView({
         />
       )}
 
-      {/* TAB 2: PREFERÊNCIAS DE NOTIFICAÇÃO PUSH */}
+      {/* TAB 2: PREFERÊNCIAS DE NOTIFICAÇÃO PUSH E VERIFICAÇÃO */}
       {subTab === 'notificacoes' && (
-        <NotificationPreferencesScreen
-          permission={pushPermission}
-          swReady={swReady}
-          prefs={pushPrefs}
-          history={pushHistory}
-          statusMessage={pushStatusMessage}
-          onToggleEnable={onToggleBrowserPush}
-          onUpdatePrefs={onUpdateBrowserPushPrefs}
-          onResetPrefs={onResetBrowserPushPrefs}
-          onSaveConfirm={onSaveBrowserPushPrefs}
-          onSendTest={onSendTestBrowserPush}
-          onClearHistory={onClearPushHistory}
-          onNavigateTarget={onNavigatePushTarget}
-        />
+        <div className="space-y-5">
+          <VerificationDeliveryStatusCard
+            officeName={state.config.prest.nome}
+            defaultEmail={state.config.prest.email}
+            defaultPhone={state.config.prest.contato}
+          />
+          <NotificationPreferencesScreen
+            permission={pushPermission}
+            swReady={swReady}
+            prefs={pushPrefs}
+            history={pushHistory}
+            statusMessage={pushStatusMessage}
+            onToggleEnable={onToggleBrowserPush}
+            onUpdatePrefs={onUpdateBrowserPushPrefs}
+            onResetPrefs={onResetBrowserPushPrefs}
+            onSaveConfirm={onSaveBrowserPushPrefs}
+            onSendTest={onSendTestBrowserPush}
+            onClearHistory={onClearPushHistory}
+            onNavigateTarget={onNavigatePushTarget}
+          />
+        </div>
       )}
 
       {/* TAB 3: ALERTAS E LEMBRETES */}
